@@ -57,6 +57,14 @@ class PlaybackService : MediaLibraryService() {
 
     /** Per book: the newest progress this player's position already reflects. */
     private val knownProgressAt = HashMap<String, Long>()
+
+    /**
+     * Per book: where this player last was when it loaded, saved or followed another device.
+     * A save only counts as new listening if the player moved since then; otherwise a paused,
+     * stale player (shut down in the background, say) would stamp its old position as the
+     * newest and overwrite what you listened to elsewhere.
+     */
+    private val recorded = HashMap<String, Pair<Int, Long>>()
     @Volatile private var onBluetooth = false
     private val keepAlive = KeepAliveNoise { onBluetooth && app.settings.bluetoothKeepAlive.value }
     private var deviceCallback: AudioDeviceCallback? = null
@@ -176,7 +184,10 @@ class PlaybackService : MediaLibraryService() {
         if (!::player.isInitialized) return
         val (bookId, track) = BookMedia.parse(player.currentMediaItem?.mediaId) ?: return
         if (player.playbackState == Player.STATE_IDLE && finished == null) return
-        app.library.saveProgress(bookId, track, player.currentPosition, finished)
+        val pos = player.currentPosition
+        if (finished == null) recorded[bookId]?.let { (t, p) -> if (t == track && kotlin.math.abs(p - pos) < 1_500) return }
+        app.library.saveProgress(bookId, track, pos, finished)
+        recorded[bookId] = track to pos
         app.library.progress.value[bookId]?.let { knownProgressAt[bookId] = it.updatedAt }
     }
 
@@ -208,6 +219,7 @@ class PlaybackService : MediaLibraryService() {
         if (kotlin.math.abs(here - there) < 2_000) return false
         DiagLog.i(TAG, "continuing from another device: ${Library.formatClock(there)} (was ${Library.formatClock(here)})")
         player.seekTo(p.trackIndex.coerceIn(0, (player.mediaItemCount - 1).coerceAtLeast(0)), p.positionMs)
+        recorded[book.id] = p.trackIndex to p.positionMs
         return true
     }
 
@@ -326,6 +338,7 @@ class PlaybackService : MediaLibraryService() {
         knownProgressAt[book.id] = p?.updatedAt ?: 0
         val (index, pos) = if (p == null || p.finished) 0 to 0L
         else p.trackIndex.coerceIn(0, items.lastIndex) to p.positionMs
+        recorded[book.id] = index to pos
         return MediaSession.MediaItemsWithStartPosition(items, index, pos)
     }
 

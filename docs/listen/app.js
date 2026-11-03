@@ -31,6 +31,9 @@ const BD = (() => {
   // ---- state -------------------------------------------------------------------------
   let token = null, tokenExp = 0, tokenAt = 0, tokenClient = null, pendingToken = null;
   let unsynced = false;     // progress we couldn't write to Drive yet (session expired)
+  let lastPullAt = 0;
+  const knownAt = {};       // bookId -> updatedAt of the progress the loaded position reflects
+  let recorded = null;      // {bookId, track, pos}: where this tab last loaded, saved or followed
   let email = store.get('email', null);
   let books = [];           // ready books from library.json
   let progress = {};        // bookId -> {trackIndex, positionMs, updatedAt, lastPlayedAt, finished}
@@ -157,6 +160,7 @@ const BD = (() => {
         tokenExp = tokenAt + resp.expires_in * 1000;
         toWorker({ type: 'token', token });
         setSyncWarning(false);
+        lastPullAt = 0; // couldn't check Drive while signed out: do it before the next resume
         if (unsynced && cur) saveProgress(); // send what we couldn't while signed out
         p && p.resolve(token);
       },
@@ -261,34 +265,61 @@ const BD = (() => {
   async function pull() {
     if (!token || Date.now() > tokenExp - 60_000) return;
     try {
-      const before = cur && progress[cur.book.id];
       await loadAll();
+      lastPullAt = Date.now();
       renderLibrary();
-      const now = cur && progress[cur.book.id];
-      if (cur && audio.paused && now && (!before || now.updatedAt > before.updatedAt)) {
-        const there = trackOffset(cur.book, now.trackIndex) + now.positionMs;
-        if (Math.abs(there - globalNow()) > 2000) { seekGlobal(there, false); toast('Picked up where you left off on another device'); }
-      }
+      followNewer();
     } catch (e) { if (!(e instanceof AuthError)) console.warn('pull failed', e); }
   }
 
-  async function saveProgress({ keepalive = false } = {}) {
+  /** If the loaded book is paused and another device listened since this tab last knew, go there. */
+  function followNewer() {
+    if (!cur || !audio.paused) return;
+    const id = cur.book.id, p = progress[id];
+    if (!p || p.finished || p.updatedAt <= (knownAt[id] ?? Infinity)) return;
+    knownAt[id] = p.updatedAt;
+    const there = trackOffset(cur.book, p.trackIndex) + p.positionMs;
+    recorded = { bookId: id, track: p.trackIndex, pos: p.positionMs };
+    if (Math.abs(there - globalNow()) > 2000) {
+      seekGlobal(there, false, false);
+      pausedAt = 0; // continue exactly there, no smart rewind
+      toast('Picked up where you left off on another device');
+    }
+  }
+
+  /** Before resuming or opening a book: check Drive if we haven't lately (gives up after 2.5 s). */
+  async function freshen() {
+    if (!token || Date.now() > tokenExp - 60_000 || Date.now() - lastPullAt < 5_000) return;
+    await Promise.race([pull(), new Promise((r) => setTimeout(r, 2500))]);
+  }
+
+  /**
+   * Note this tab's position as new listening, but only if it moved since it was last loaded,
+   * saved or synced. A paused, stale tab must never stamp its old position as the newest.
+   */
+  function recordPosition() {
+    const id = cur.book.id, [track, pos] = locate(cur.book, globalNow());
+    if (recorded && recorded.bookId === id && recorded.track === track && Math.abs(recorded.pos - pos) < 1500) return false;
+    const t = Date.now();
+    progress[id] = { trackIndex: track, positionMs: Math.round(pos), updatedAt: t, lastPlayedAt: t, finished: false };
+    knownAt[id] = t;
+    recorded = { bookId: id, track, pos };
+    store.set('progress', progress);
+    unsynced = true; // owed to Drive until a save succeeds
+    return true;
+  }
+
+  async function saveProgress({ keepalive = false, force = false } = {}) {
     if (!cur) return;
+    const moved = force || recordPosition();
+    lastSaved = Date.now();
+    if (!moved && !unsynced) return; // nothing new to tell Drive
     if (!token || Date.now() > tokenExp) {
-      // Keep the position locally and flag it; it goes to Drive after the next reconnect.
-      const t = Date.now(), [track, pos] = locate(cur.book, globalNow());
-      progress[cur.book.id] = { trackIndex: track, positionMs: Math.round(pos), updatedAt: t, lastPlayedAt: t, finished: false };
-      store.set('progress', progress);
-      lastSaved = t; unsynced = true; token = null;
+      // Keep it locally (stamped with when you actually listened) and send it after reconnecting.
+      unsynced = true; token = null;
       setSyncWarning(true);
       return;
     }
-    const t = Date.now();
-    const g = globalNow();
-    const [track, pos] = locate(cur.book, g);
-    progress[cur.book.id] = { trackIndex: track, positionMs: Math.round(pos), updatedAt: t, lastPlayedAt: t, finished: false };
-    store.set('progress', progress);
-    lastSaved = t;
     try {
       // Merge with Drive first so a book another device saved meanwhile isn't overwritten.
       // (On page close there's no time for that; we merge with what we last saw.)
@@ -404,13 +435,16 @@ const BD = (() => {
   }
 
   // ---- playback ----------------------------------------------------------------------
-  function openBook(b, autoplay) {
+  async function openBook(b, autoplay) {
     if (cur && cur.book.id === b.id) { if (autoplay && audio.paused) play(); show('player'); return; }
     if (cur) saveProgress();
+    await freshen();
     const p = progress[b.id];
     const start = p && !p.finished ? [clamp(p.trackIndex, 0, b.tracks.length - 1), p.positionMs] : [0, 0];
     if (p && p.finished) progress[b.id] = { ...p, finished: false, trackIndex: 0, positionMs: 0 };
     cur = { book: b, track: -1 };
+    knownAt[b.id] = p ? p.updatedAt : 0;
+    recorded = { bookId: b.id, track: start[0], pos: start[1] };
     pausedAt = 0;
     sleepOff();
     renderPlayerStatic();
@@ -430,8 +464,10 @@ const BD = (() => {
     else audio.load();
   }
 
-  function play() {
+  async function play() {
     if (!cur) return;
+    await freshen(); // another device may have got further: continue from there
+    if (!audio.paused) return;
     // Smart rewind, like the app: back a little after a pause, more after a long break.
     if (pausedAt) {
       const gap = Date.now() - pausedAt;
@@ -440,18 +476,23 @@ const BD = (() => {
       pausedAt = 0;
     }
     if (audio.error || !audio.src) { const g = globalNow(); const [ti, pos] = locate(cur.book, g); loadTrack(ti, pos, true); return; }
-    audio.play().catch((e) => { if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message); });
+    audio.play().catch((e) => {
+      if (e.name === 'NotAllowedError') showStatus('Tap play again to start.');
+      else if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message);
+    });
   }
   const pause = () => audio.pause();
   const togglePlay = () => (audio.paused ? play() : pause());
 
-  function seekGlobal(g, keepPlaying) {
+  function seekGlobal(g, keepPlaying, fromUser = true) {
     const b = cur.book;
     g = clamp(g, 0, Math.max(0, bookDuration(b) - 500));
     const [ti, pos] = locate(b, g);
     if (ti === cur.track && pendingSeek == null && audio.readyState >= 1) audio.currentTime = pos / 1000;
     else if (ti === cur.track) pendingSeek = pos / 1000;
     else loadTrack(ti, pos, keepPlaying ?? !audio.paused);
+    // A seek you made is new listening position: it beats older progress from elsewhere.
+    if (fromUser) recordPosition();
     tick(true);
   }
   const skip = (ms) => cur && seekGlobal(globalNow() + ms);
@@ -484,7 +525,8 @@ const BD = (() => {
     if (cur) {
       const t = Date.now();
       progress[cur.book.id] = { trackIndex: 0, positionMs: 0, updatedAt: t, lastPlayedAt: t, finished: true };
-      saveProgress().then(renderLibrary);
+      knownAt[cur.book.id] = t;
+      saveProgress({ force: true }).then(renderLibrary);
       toast('Finished “' + cur.book.title + '”');
     }
   });
