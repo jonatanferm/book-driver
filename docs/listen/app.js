@@ -215,6 +215,7 @@ const BD = (() => {
       method: opts.method || 'GET',
       headers: { Authorization: 'Bearer ' + token, ...(opts.headers || {}) },
       body: opts.body, keepalive: !!opts.keepalive,
+      cache: opts.fresh ? 'no-store' : 'default', // never a stale cached copy of the library or progress
     });
     if (r.status === 401) { token = null; throw new AuthError('expired'); }
     if (!r.ok) throw new Error(`Drive ${r.status}: ${(await r.text()).slice(0, 200)}`);
@@ -248,17 +249,30 @@ const BD = (() => {
     return out;
   }
 
+  let librarySavedAt = null; // when the app last wrote library.json
+
   async function loadAll() {
-    const list = await (await api('/files?spaces=appDataFolder&pageSize=1000&fields=files(id,name)')).json();
-    files = Object.fromEntries(list.files.map((f) => [f.name, f.id]));
-    const [lib, prog] = await Promise.all([
-      files['library.json'] ? api(`/files/${files['library.json']}?alt=media`).then((r) => r.json()).catch(() => null) : null,
-      files['progress.json'] ? api(`/files/${files['progress.json']}?alt=media`).then((r) => r.json()).catch(() => null) : null,
-    ]);
+    const list = await (await api('/files?spaces=appDataFolder&pageSize=1000&orderBy=modifiedTime&fields=files(id,name,modifiedTime)', { fresh: true })).json();
+    // If a file ever exists twice, use the newest copy (the app does the same).
+    files = {}; const modified = {};
+    for (const f of list.files) {
+      if (!files[f.name] || f.modifiedTime > modified[f.name]) { files[f.name] = f.id; modified[f.name] = f.modifiedTime; }
+    }
+    librarySavedAt = modified['library.json'] ? new Date(modified['library.json']) : null;
+    const getJson = (name) => files[name] ? api(`/files/${files[name]}?alt=media`, { fresh: true }).then((r) => r.json()) : null;
+    const [lib, prog] = await Promise.all([getJson('library.json'), Promise.resolve(getJson('progress.json')).catch(() => null)]);
     books = lib ? Object.values(lib.books || {}).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length) : [];
     progress = mergeProgress(progress, prog && prog.books);
     store.set('progress', progress);
     return { hasLibrary: !!lib };
+  }
+
+  function ago(d) {
+    const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+    if (s < 90) return 'just now';
+    if (s < 5400) return Math.round(s / 60) + ' min ago';
+    if (s < 129600) return Math.round(s / 3600) + ' h ago';
+    return d.toLocaleDateString();
   }
 
   /** Pull progress from Drive; if the loaded book is paused and another device got further, follow it. */
@@ -324,7 +338,7 @@ const BD = (() => {
       // Merge with Drive first so a book another device saved meanwhile isn't overwritten.
       // (On page close there's no time for that; we merge with what we last saw.)
       if (!keepalive && files['progress.json']) {
-        const remote = await (await api(`/files/${files['progress.json']}?alt=media`)).json();
+        const remote = await (await api(`/files/${files['progress.json']}?alt=media`, { fresh: true })).json();
         progress = mergeProgress(progress, remote.books);
       }
       const body = JSON.stringify({ version: 2, books: progress });
@@ -655,7 +669,16 @@ const BD = (() => {
   $('signin').onclick = signIn;
   $('account').onclick = (e) => { e.stopPropagation(); $('menu').hidden = !$('menu').hidden; };
   document.addEventListener('click', (e) => { if (!$('menu').hidden && !$('menu').contains(e.target)) $('menu').hidden = true; });
-  $('refresh').onclick = () => act(async () => { $('menu').hidden = true; await loadAll(); renderLibrary(); toast('Library refreshed'); });
+  $('refresh').onclick = () => act(async () => {
+    $('menu').hidden = true;
+    try {
+      const { hasLibrary } = await loadAll();
+      renderLibrary();
+      toast(hasLibrary
+        ? `${books.length} book${books.length === 1 ? '' : 's'} · the app last synced the library ${ago(librarySavedAt)}. Books you just added appear after the app has synced.`
+        : 'No library in Drive yet. Open the Book Driver app (0.3.0 or newer) to upload it.', 8000);
+    } catch (e) { toast('Couldn’t refresh: ' + (e.message || e), 8000); }
+  });
   $('signout').onclick = signOut;
   document.querySelectorAll('.chip').forEach((c) => c.onclick = () => {
     filter = c.dataset.filter;
