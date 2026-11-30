@@ -35,6 +35,7 @@
 
 <!-- Library -->
 <main id="library" class="view" hidden>
+  <div id="folderBar" class="folder-bar"></div>
   <div id="continue"></div>
   <div class="chips" role="tablist">
     <button class="chip on" data-filter="all">All</button>
@@ -114,12 +115,27 @@
 <div id="menu" class="menu" hidden>
   <p id="menuEmail"></p>
   <button id="refresh" class="btn wide">Refresh library</button>
+  <button id="chooseFolder" class="btn wide">Audiobooks folder…</button>
   <button id="signout" class="btn wide">Sign out</button>
+</div>
+
+<!-- Folder picker -->
+<div id="folderPicker" class="sheet-wrap" hidden>
+  <div class="sheet picker" role="dialog" aria-label="Choose your audiobooks folder">
+    <span class="label">Audiobooks folder</span>
+    <p class="picker-hint">Books in this folder and its subfolders show up in Book Driver by themselves: here and in the app.</p>
+    <div id="fpCrumbs" class="crumbs"></div>
+    <ul id="fpList" class="fp-list"></ul>
+    <p id="fpHere" class="picker-hint"></p>
+    <button id="fpUse" class="btn primary wide">Use this folder</button>
+    <button id="fpCancel" class="btn wide">Cancel</button>
+  </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>
 <audio id="audio" preload="auto"></audio>
 
+<script src="importer.js"></script>
 <script src="app.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer onload="BD.gsiLoaded()" onerror="BD.gsiFailed()"></script>
 </body>

@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -24,7 +25,7 @@ import se.jferm.bookdriver.data.Book
 import se.jferm.bookdriver.playback.BookMedia
 import se.jferm.bookdriver.playback.PlaybackService
 
-enum class AuthKind { CONNECT, PICK }
+enum class AuthKind { CONNECT, PICK, FOLDER }
 
 enum class Screen { Welcome, Library, Player, Chapters, AddBook }
 
@@ -142,6 +143,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (library.books.value.isEmpty()) open(Screen.AddBook)
                 }
                 AuthKind.PICK -> importPicked(picked)
+                AuthKind.FOLDER -> {
+                    val added = deps.folderWatch.scan()
+                    _toast.value = when {
+                        !auth.canReadDrive.value -> "Without that permission, books in your audiobooks folder won't show up."
+                        added > 0 -> "Adding $added book${if (added == 1) "" else "s"} from your audiobooks folder"
+                        else -> "Watching your audiobooks folder"
+                    }
+                }
             }
         }
     }
@@ -191,16 +200,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             deps.progressSync.syncNow()
             val summary = deps.librarySync.syncNow()
             followRemoteProgress(before)
+            val fromFolder = deps.folderWatch.scan()
             lastForegroundSync = System.currentTimeMillis()
-            _toast.value = summary
+            _toast.value = if (fromFolder > 0) "$summary · adding $fromFolder from your audiobooks folder" else summary
         }
     }
+
+    val watchedFolder = deps.folderWatch.folder
+
+    /** The audiobooks folder, when it needs the "see your Drive files" permission (for the banner). */
+    val folderNeedsPermission = kotlinx.coroutines.flow.combine(deps.folderWatch.folder, auth.canReadDrive, auth.account) { f, can, acct ->
+        f?.name?.takeIf { !can && acct != null }
+    }.stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, null)
 
     private suspend fun syncWithDrive() {
         val before = library.progress.value
         deps.progressSync.syncNow()
-        deps.librarySync.syncNow()
+        deps.librarySync.syncNow() // picks up books the web player added
         followRemoteProgress(before)
+        deps.folderWatch.scan()    // then anything new in the audiobooks folder
     }
 
     /**

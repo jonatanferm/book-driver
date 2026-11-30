@@ -80,6 +80,7 @@ class LibraryActions(
     val onRemove: (String) -> Unit,
     val onSetFinished: (String, Boolean) -> Unit,
     val onRetry: (String) -> Unit,
+    val onAllowFolder: () -> Unit,
 )
 
 fun progressFraction(book: Book, p: Progress?): Float {
@@ -97,6 +98,7 @@ fun LibraryScreen(
     account: String?,
     coversDir: File,
     actions: LibraryActions,
+    folderNeedsPermission: String? = null,
 ) {
     var filter by rememberSaveable { mutableStateOf(Filter.All) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -131,6 +133,9 @@ fun LibraryScreen(
         ) {
             item(span = { GridItemSpan(2) }) {
                 Header(searching, query, account, onQuery = { query = it }, onToggleSearch = { searching = !searching; if (!searching) query = "" }, actions)
+            }
+            if (folderNeedsPermission != null) {
+                item(span = { GridItemSpan(2) }) { FolderPermissionCard(folderNeedsPermission, actions.onAllowFolder) }
             }
             if (books.isEmpty()) {
                 item(span = { GridItemSpan(2) }) { EmptyLibrary(actions.onAddBook) }
@@ -324,5 +329,24 @@ private fun EmptyLibrary(onAdd: () -> Unit) {
         Text("Add an audiobook from your Google Drive to start listening.", style = Type.body, color = BD.Muted)
         Spacer(Modifier.height(8.dp))
         PrimaryButton("Add a book", onAdd, icon = BdIcons.Plus)
+    }
+}
+
+/** The audiobooks folder (chosen in the web player) needs "see your Drive files" to find new books. */
+@Composable
+private fun FolderPermissionCard(folderName: String, onAllow: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .background(BD.Surface, androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+            .border(1.dp, BD.AmberLine, androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Watch “$folderName”", style = Type.bodyStrong, color = BD.Text)
+        Text(
+            "Books you put in your audiobooks folder show up here by themselves once Book Driver may see your Drive files.",
+            style = Type.small, color = BD.Muted,
+        )
+        PrimaryButton("Allow", onClick = onAllow)
     }
 }

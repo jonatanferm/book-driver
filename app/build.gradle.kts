@@ -21,8 +21,8 @@ android {
         applicationId = "se.jferm.bookdriver"
         minSdk = 26
         targetSdk = 37
-        versionCode = 9
-        versionName = "0.3.3"
+        versionCode = 10
+        versionName = "0.4.0"
     }
 
     // Project-local debug key (gitignored), so the debug SHA-1 is known and stable.

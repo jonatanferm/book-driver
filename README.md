@@ -47,18 +47,25 @@ No Android phone at hand? The [web player](https://jonatanferm.github.io/book-dr
 
 ## Privacy
 
-Book Driver asks for two narrow Google permissions and nothing else:
+Book Driver asks for three Google permissions:
 
-| Scope | What it allows |
+| Scope | What it's used for |
 |---|---|
-| `drive.file` | Only the files **you pick** in the Drive picker. The app can't see anything else in your Drive. |
-| `drive.appdata` | A hidden folder only this app can read, used for your listening progress. |
+| `drive.file` | The files **you pick** in the Drive picker. |
+| `drive.readonly` | Finding books in the **audiobooks folder you choose**, so books you drop there show up by themselves. Book Driver only looks in that folder and never changes anything. It's optional: untick it and you pick books instead. |
+| `drive.appdata` | A hidden folder only this app can read, for your library, progress and settings. |
 
 There is no Book Driver server and no analytics. Your Drive talks to your phone, that's it. Full details: [privacy policy](https://jonatanferm.github.io/book-driver/privacy.html).
 
 ## Adding books
 
-Tap **+** and pick files in the Google Drive picker.
+**Easiest: an audiobooks folder.** In the [web player](https://jonatanferm.github.io/book-driver/listen/), choose a Drive folder once (*Choose folder*, or *Audiobooks folder…* in the account menu). Anything you put in it or its subfolders, from Drive's own app, your computer or anywhere else, shows up in the web player and the app by themselves: they check the folder when you open them, and the web player's *Refresh library* checks right away. A book you remove stays removed even if its files are still in the folder.
+
+- Every `.m4b` becomes its own book.
+- Other audio files (a folder of MP3 chapters) become one book per folder, in natural order (`2` before `10`).
+- A folder's name doubles as the series name for the book inside it, except for the audiobooks folder itself.
+
+**Or pick files in the app:** tap **+** and pick files in the Google Drive picker.
 
 - **An `.m4b` file:** tap it. Each `.m4b` becomes its own book.
 - **A folder of chapter files:** open the folder, long-press the first file, then tap the rest. Files picked from the same folder become one book.
@@ -81,7 +88,7 @@ Because Google matches Android sign-in to an app's package name and signing key,
 3. **Google Auth Platform:**
    - *Branding:* app name and support email.
    - *Audience:* External. Use **Testing** and add yourself as a test user, or **In production** to let anyone sign in.
-   - *Data access:* add `.../auth/drive.file` and `.../auth/drive.appdata`. Both are non-sensitive, so no Google verification is needed.
+   - *Data access:* add `.../auth/drive.file`, `.../auth/drive.appdata` and `.../auth/drive.readonly`. The first two are non-sensitive. `drive.readonly` is a *restricted* scope: until Google verifies the app (which includes a paid yearly security assessment), people see a "Google hasn't verified this app" warning once and it's capped at 100 users. Leave it out if you only want picking.
 4. **Create an Android OAuth client** (*Clients → Create client → Android*):
    - Package name: `se.jferm.bookdriver` (or your own `applicationId` if you fork).
    - SHA-1: from `./gradlew signingReport`. Debug builds use `keystore/debug.keystore` if it exists (it's gitignored), otherwise your usual `~/.android/debug.keystore`.
@@ -123,7 +130,8 @@ Stack: Kotlin, Jetpack Compose, Media3 (ExoPlayer, session, cache), OkHttp, Goog
 ## Tests
 
 ```sh
-./gradlew testDebugUnitTest
+./gradlew testDebugUnitTest      # app
+node docs/listen/importer.test.js # web player's importer, same fixtures and expectations
 ```
 
 Parser tests run against small ffmpeg-made fixtures in `app/src/test/resources`: Nero and QuickTime chapters, a `moov` box at the end of the file, tags and cover art, and MP3 durations with and without a Xing header.

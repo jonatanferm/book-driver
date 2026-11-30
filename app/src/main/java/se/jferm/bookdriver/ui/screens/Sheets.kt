@@ -172,7 +172,7 @@ class SettingsActions(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsSheet(account: String?, smartRewind: Boolean, skipSilence: Boolean, pauseForOtherSounds: Boolean, bluetoothKeepAlive: Boolean, version: String, actions: SettingsActions) {
+fun SettingsSheet(account: String?, smartRewind: Boolean, skipSilence: Boolean, pauseForOtherSounds: Boolean, bluetoothKeepAlive: Boolean, version: String, actions: SettingsActions, folderName: String? = null) {
     ModalBottomSheet(
         onDismissRequest = actions.onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -189,6 +189,11 @@ fun SettingsSheet(account: String?, smartRewind: Boolean, skipSilence: Boolean, 
                 SettingButton("Switch account", BdIcons.ChevronRight, Modifier.weight(1f), actions.onSwitchAccount)
                 SettingButton("Sign out", BdIcons.Logout, Modifier.weight(1f), actions.onSignOut)
             }
+            Text(
+                if (folderName != null) "Audiobooks folder: $folderName. Books you put there show up by themselves."
+                else "Tip: choose an audiobooks folder in the web player (jonatanferm.github.io/book-driver/listen) and books you put there show up by themselves.",
+                style = Type.small, color = BD.Muted,
+            )
             SettingButton("Sync with Drive now", BdIcons.Check, Modifier.fillMaxWidth(), actions.onSyncNow)
             Text(
                 "Your library and progress sync by themselves. This does it right away and says what happened.",

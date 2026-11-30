@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
             val request = when (kind) {
                 AuthKind.CONNECT -> vm.auth.connectRequest()
                 AuthKind.PICK -> vm.auth.pickerRequest(allowFolders = true)
+                AuthKind.FOLDER -> vm.auth.folderRequest()
             }
             try {
                 val result = vm.auth.authorize(request)
@@ -125,6 +126,8 @@ class MainActivity : ComponentActivity() {
                 val sleep by vm.sleepTimer.state.collectAsStateWithLifecycle()
                 val smartRewind by vm.settings.smartRewind.collectAsStateWithLifecycle()
                 val skipSilence by vm.settings.skipSilence.collectAsStateWithLifecycle()
+                val folderNeedsPermission by vm.folderNeedsPermission.collectAsStateWithLifecycle()
+                val watchedFolder by vm.watchedFolder.collectAsStateWithLifecycle()
                 val pauseForSounds by vm.settings.pauseForOtherSounds.collectAsStateWithLifecycle()
                 val btKeepAlive by vm.settings.bluetoothKeepAlive.collectAsStateWithLifecycle()
                 val shake by vm.settings.shakeToExtend.collectAsStateWithLifecycle()
@@ -154,7 +157,9 @@ class MainActivity : ComponentActivity() {
                                     onRemove = vm::removeBook,
                                     onSetFinished = vm::setFinished,
                                     onRetry = vm::retryImport,
+                                    onAllowFolder = { startAuth(AuthKind.FOLDER) },
                                 ),
+                                folderNeedsPermission = folderNeedsPermission,
                             )
                             Screen.Player -> if (currentBook == null) {
                                 LaunchedEffect(Unit) { kotlinx.coroutines.delay(1500); if (vm.currentBook() == null) vm.back() }
@@ -223,6 +228,7 @@ class MainActivity : ComponentActivity() {
                                 onBluetoothKeepAlive = vm.settings::setBluetoothKeepAlive,
                                 onDismiss = { vm.showSheet(Sheet.None) },
                             ),
+                            folderName = watchedFolder?.name,
                         )
                         Sheet.None -> Unit
                     }

@@ -37,6 +37,32 @@ class BookImporter(
 
     private val probeLock = Mutex()
 
+    /**
+     * The audiobooks folder (chosen in the web player). A book's folder name doubles as its
+     * series name, except for this folder itself; the web importer follows the same rule.
+     */
+    @Volatile var watchedFolderId: String? = null
+
+    /**
+     * Add audio files found in the audiobooks folder: same grouping as picked files, so a book
+     * gets the same id whichever side (app or web player) adds it. Books you removed stay
+     * removed even though their files are still in the folder. Returns how many were added.
+     */
+    suspend fun importFromFolder(files: List<DriveFile>): Int {
+        val fresh = files.filter { it.isAudio && !repo.containsFile(it.id) }
+        val removed = repo.removed.value.keys
+        var added = 0
+        for (group in group(fresh)) {
+            if (group.first().id in removed || repo.book(group.first().id) != null) continue
+            val book = placeholderBook(group)
+            repo.upsert(book)
+            added++
+            scope.launch(Dispatchers.IO) { probeLock.withLock { probe(book.id) } }
+        }
+        if (added > 0) DiagLog.i(TAG, "audiobooks folder: $added new book(s)")
+        return added
+    }
+
     suspend fun import(pickedIds: List<String>): Result {
         val audio = mutableListOf<DriveFile>()
         var notAudio = 0
@@ -174,6 +200,7 @@ class BookImporter(
     private suspend fun parentFolderName(book: Book): String? {
         val file = runCatching { drive.get(book.tracks.first().fileId) }.getOrNull() ?: return null
         val parent = file.parents.firstOrNull() ?: return null
+        if (parent == watchedFolderId) return null
         return runCatching { drive.get(parent).name }.getOrNull()?.takeIf { it != "My Drive" }
     }
 

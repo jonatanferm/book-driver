@@ -12,7 +12,8 @@
 
 const BD = (() => {
   const CLIENT_ID = '1007063070283-jcrvnps2mf5inu5gd5bd5fktnm86fh8f.apps.googleusercontent.com';
-  const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata';
+  // drive.readonly: to find books in the audiobooks folder you choose (files you add straight to Drive).
+  const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.readonly';
   const API = 'https://www.googleapis.com/drive/v3';
   const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
   const SAVE_EVERY_MS = 30_000;
@@ -30,6 +31,7 @@ const BD = (() => {
 
   // ---- state -------------------------------------------------------------------------
   let token = null, tokenExp = 0, tokenAt = 0, tokenClient = null, pendingToken = null;
+  let canReadDrive = false; // granted "see your Drive files" (for the audiobooks folder)
   let unsynced = false;     // progress we couldn't write to Drive yet (session expired)
   let lastPullAt = 0;
   const knownAt = {};       // bookId -> updatedAt of the progress the loaded position reflects
@@ -151,10 +153,14 @@ const BD = (() => {
       callback: (resp) => {
         const p = pendingToken; pendingToken = null;
         if (resp.error) { p && p.reject(new Error(resp.error)); return; }
-        if (!SCOPES.split(' ').every((s) => google.accounts.oauth2.hasGrantedAllScopes(resp, s))) {
-          p && p.reject(new Error('Book Driver needs both Drive permissions to find your library.'));
+        // Google lets people untick single permissions. The library needs the first two; the
+        // third only matters for the audiobooks folder, which asks for it when you use it.
+        const [fileScope, appScope, readScope] = SCOPES.split(' ');
+        if (![fileScope, appScope].every((s) => google.accounts.oauth2.hasGrantedAllScopes(resp, s))) {
+          p && p.reject(new Error('Book Driver needs its Drive permissions to find your library.'));
           return;
         }
+        canReadDrive = google.accounts.oauth2.hasGrantedAllScopes(resp, readScope);
         token = resp.access_token;
         tokenAt = Date.now();
         tokenExp = tokenAt + resp.expires_in * 1000;
@@ -249,7 +255,9 @@ const BD = (() => {
     return out;
   }
 
-  let librarySavedAt = null; // when the app last wrote library.json
+  let librarySavedAt = null; // when library.json was last written
+  let libraryEntries = {};   // library.json as stored: id -> {book|null, updatedAt}
+  let settings = {};         // settings.json: { libraryFolder: {id, name}, updatedAt }
 
   async function loadAll() {
     const list = await (await api('/files?spaces=appDataFolder&pageSize=1000&orderBy=modifiedTime&fields=files(id,name,modifiedTime)', { fresh: true })).json();
@@ -260,8 +268,11 @@ const BD = (() => {
     }
     librarySavedAt = modified['library.json'] ? new Date(modified['library.json']) : null;
     const getJson = (name) => files[name] ? api(`/files/${files[name]}?alt=media`, { fresh: true }).then((r) => r.json()) : null;
-    const [lib, prog] = await Promise.all([getJson('library.json'), Promise.resolve(getJson('progress.json')).catch(() => null)]);
-    books = lib ? Object.values(lib.books || {}).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length) : [];
+    const [lib, prog, set] = await Promise.all([getJson('library.json'), Promise.resolve(getJson('progress.json')).catch(() => null),
+      Promise.resolve(getJson('settings.json')).catch(() => null)]);
+    libraryEntries = (lib && lib.books) || {};
+    settings = set || {};
+    books = Object.values(libraryEntries).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length);
     progress = mergeProgress(progress, prog && prog.books);
     store.set('progress', progress);
     return { hasLibrary: !!lib };
@@ -360,6 +371,218 @@ const BD = (() => {
     }
   }
 
+  // ---- audiobooks folder: books you put in Drive show up by themselves ---------------
+  const FOLDER_MIME = 'application/vnd.google-apps.folder';
+  let scanning = null, lastScanAt = 0, scanStatus = '';
+
+  async function listChildren(folderId, foldersOnly) {
+    const out = []; let pageToken = '';
+    do {
+      const q = encodeURIComponent(`'${folderId}' in parents and trashed = false${foldersOnly ? ` and mimeType = '${FOLDER_MIME}'` : ''}`);
+      const r = await (await api(`/files?q=${q}&pageSize=1000&orderBy=name&fields=nextPageToken,files(id,name,mimeType,size,parents)${pageToken ? '&pageToken=' + pageToken : ''}`, { fresh: true })).json();
+      out.push(...r.files); pageToken = r.nextPageToken || '';
+    } while (pageToken);
+    return out;
+  }
+
+  async function saveSettings(change) {
+    // Re-read so another device's change isn't lost; settings are tiny and rarely written.
+    let current = {};
+    if (files['settings.json']) current = await (await api(`/files/${files['settings.json']}?alt=media`, { fresh: true })).json().catch(() => ({}));
+    settings = { ...current, ...change, version: 1, updatedAt: Date.now() };
+    await writeAppDataJson('settings.json', settings);
+  }
+
+  async function writeAppDataJson(name, obj) {
+    const body = JSON.stringify(obj);
+    if (files[name]) {
+      await api(`/files/${files[name]}?uploadType=media`, { upload: true, method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+    } else {
+      files[name] = await createAppDataFile(name, new Blob([body], { type: 'application/json' }));
+    }
+  }
+
+  async function createAppDataFile(name, blob) {
+    const boundary = 'bd' + Math.random().toString(36).slice(2);
+    const meta = JSON.stringify({ name, parents: ['appDataFolder'] });
+    const body = new Blob([`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${blob.type || 'application/octet-stream'}\r\n\r\n`,
+      blob, `\r\n--${boundary}--`]);
+    const r = await api('/files?uploadType=multipart&fields=id', { upload: true, method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
+    return (await r.json()).id;
+  }
+
+  function openSource(file) {
+    return new BDImport.RangeSource(async (offset, length) => {
+      const r = await api(`/files/${encodeURIComponent(file.id)}?alt=media`, { headers: { Range: `bytes=${offset}-${offset + length - 1}` }, fresh: true });
+      const buf = new Uint8Array(await r.arrayBuffer());
+      // A server that ignores Range sends the whole file: cut out what we asked for.
+      return r.status === 206 ? buf : buf.slice(offset, offset + length);
+    }, Number(file.size) || 0);
+  }
+
+  /** Walk the folder and its subfolders for audio files. */
+  async function walk(rootId, rootName) {
+    const audio = [], names = { [rootId]: rootName };
+    let queue = [rootId], folders = 0;
+    for (let depth = 0; depth < 8 && queue.length; depth++) {
+      const next = [];
+      for (const id of queue) {
+        if (++folders > 400) break;
+        for (const f of await listChildren(id, false)) {
+          if (f.mimeType === FOLDER_MIME) { names[f.id] = f.name; next.push(f.id); }
+          else if (BDImport.isAudio(f)) audio.push(f);
+        }
+      }
+      queue = next;
+    }
+    return { audio, names };
+  }
+
+  function setScanStatus(text) { scanStatus = text; renderFolderBar(); }
+
+  /**
+   * Find audio files in the audiobooks folder that aren't in the library yet, read their
+   * chapters/tags/covers and add them to library.json, where the app picks them up too.
+   * Returns how many books were added.
+   */
+  function scanFolder({ force = false } = {}) {
+    if (scanning) return scanning;
+    const folder = settings.libraryFolder;
+    if (!folder || !token || !canReadDrive || (!force && Date.now() - lastScanAt < 120_000)) { renderFolderBar(); return Promise.resolve(0); }
+    scanning = (async () => {
+      let added = 0;
+      try {
+        setScanStatus('Checking for new books…');
+        const { audio, names } = await walk(folder.id, folder.name);
+        const known = new Set();
+        for (const e of Object.values(libraryEntries)) if (e && e.book) e.book.tracks.forEach((t) => known.add(t.fileId));
+        const removed = new Set(Object.keys(libraryEntries).filter((id) => libraryEntries[id] && !libraryEntries[id].book));
+        // Same grouping as the app, so a book gets the same id whichever side adds it. A book
+        // you removed stays removed even though its files are still in the folder.
+        const groups = BDImport.groupFiles(audio.filter((f) => !known.has(f.id))).filter((g) => !removed.has(g[0].id));
+        for (const [i, g] of groups.entries()) {
+          setScanStatus(`Adding ${groups.length} new book${groups.length === 1 ? '' : 's'} from “${folder.name}” (${i + 1}/${groups.length})…`);
+          try {
+            // A book's folder name doubles as its series, except for the audiobooks folder itself.
+            const parent = g[0].parents && g[0].parents[0];
+            const { book, cover } = await BDImport.buildBook(g, openSource, parent === folder.id ? null : names[parent]);
+            if (cover && !files[`cover-${book.id}.img`]) {
+              files[`cover-${book.id}.img`] = await createAppDataFile(`cover-${book.id}.img`, new Blob([cover], { type: 'image/jpeg' }));
+            }
+            await addToLibrary(book);
+            added++;
+            renderLibrary();
+          } catch (e) { console.warn('could not add', g.map((f) => f.name), e); }
+        }
+        lastScanAt = Date.now();
+        setScanStatus(added ? `Added ${added} book${added === 1 ? '' : 's'} from “${folder.name}”` : '');
+      } catch (e) {
+        setScanStatus('');
+        if (!(e instanceof AuthError)) toast('Couldn’t check your audiobooks folder: ' + (e.message || e), 6000);
+      } finally { scanning = null; }
+      return added;
+    })();
+    return scanning;
+  }
+
+  /** Read-merge-write library.json so books the app added in the meantime aren't lost. */
+  async function addToLibrary(book) {
+    let remote = {};
+    if (files['library.json']) remote = ((await (await api(`/files/${files['library.json']}?alt=media`, { fresh: true })).json()).books) || {};
+    const { merged } = BDImport.mergeLibrary({ [book.id]: { book, updatedAt: book.updatedAt } }, remote);
+    await writeAppDataJson('library.json', { version: 1, books: merged });
+    libraryEntries = merged;
+    librarySavedAt = new Date();
+    books = Object.values(merged).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length);
+  }
+
+  function renderFolderBar() {
+    const bar = $('folderBar'); bar.replaceChildren();
+    const folder = settings.libraryFolder;
+    if (folder && !canReadDrive && token) {
+      const card = el('div', 'folder-card');
+      const p = el('p'); p.append(el('b', null, `Watching “${folder.name}” needs one more permission`),
+        document.createTextNode('Allow Book Driver to see your Drive files so books you put in that folder show up.'));
+      const btn = el('button', 'btn primary', 'Allow');
+      btn.onclick = () => act(async () => { await requestToken(); if (canReadDrive) scanFolder({ force: true }); });
+      card.append(p, btn); bar.append(card);
+      return;
+    }
+    if (!folder) {
+      const card = el('div', 'folder-card');
+      const p = el('p'); p.append(el('b', null, 'Choose your audiobooks folder'),
+        document.createTextNode('Books you put in that Drive folder (subfolders too) show up here and in the app by themselves.'));
+      const btn = el('button', 'btn primary', 'Choose folder');
+      btn.onclick = () => act(openPicker);
+      card.append(p, btn); bar.append(card);
+      return;
+    }
+    const line = el('div', 'folder-line');
+    line.append(document.createTextNode('Audiobooks folder:'), el('b', null, folder.name));
+    const change = el('button', 'linkish', 'Change'); change.onclick = () => act(openPicker);
+    line.append(change);
+    if (scanStatus) line.append(el('span', null, '· ' + scanStatus));
+    bar.append(line);
+  }
+
+  // Folder picker: browse My Drive, pick one folder.
+  let pickerPath = [];
+  async function openPicker() {
+    $('menu').hidden = true;
+    if (!canReadDrive) {
+      // Ask again for the permission that was left unticked (this runs inside a click).
+      await requestToken().catch(() => {});
+      if (!canReadDrive) { toast('To use a folder, allow Book Driver to see your Drive files when Google asks.', 7000); return; }
+    }
+    pickerPath = [{ id: 'root', name: 'My Drive' }];
+    $('folderPicker').hidden = false;
+    await renderPicker();
+  }
+  async function renderPicker() {
+    const here = pickerPath[pickerPath.length - 1];
+    const crumbs = $('fpCrumbs'); crumbs.replaceChildren();
+    pickerPath.forEach((p, i) => {
+      if (i) crumbs.append(document.createTextNode('›'));
+      if (i === pickerPath.length - 1) crumbs.append(el('span', null, p.name));
+      else { const b = el('button', null, p.name); b.onclick = () => { pickerPath = pickerPath.slice(0, i + 1); renderPicker(); }; crumbs.append(b); }
+    });
+    const list = $('fpList'); list.replaceChildren(el('li', 'none', 'Loading…'));
+    $('fpUse').disabled = here.id === 'root';
+    $('fpUse').textContent = here.id === 'root' ? 'Open a folder to choose it' : `Use “${here.name}”`;
+    try {
+      const kids = await listChildren(here.id, false);
+      if (pickerPath[pickerPath.length - 1] !== here) return; // navigated away meanwhile
+      const folders = kids.filter((f) => f.mimeType === FOLDER_MIME);
+      const audioHere = kids.filter((f) => BDImport.isAudio(f)).length;
+      list.replaceChildren();
+      for (const f of folders) {
+        const li = el('li'), b = el('button');
+        b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+        b.append(document.createTextNode(f.name));
+        b.onclick = () => { pickerPath.push({ id: f.id, name: f.name }); renderPicker(); };
+        li.append(b); list.append(li);
+      }
+      if (!folders.length) list.append(el('li', 'none', 'No folders in here.'));
+      $('fpHere').textContent = here.id === 'root' ? '' : audioHere ? `${audioHere} audio file${audioHere === 1 ? '' : 's'} directly in this folder (plus any in subfolders).` : 'No audio files directly in this folder; subfolders are checked too.';
+    } catch (e) {
+      list.replaceChildren(el('li', 'none', 'Couldn’t list folders: ' + (e.message || e)));
+    }
+  }
+  $('fpCancel').onclick = () => { $('folderPicker').hidden = true; };
+  $('folderPicker').onclick = (e) => { if (e.target === $('folderPicker')) $('folderPicker').hidden = true; };
+  $('fpUse').onclick = () => act(async () => {
+    const here = pickerPath[pickerPath.length - 1];
+    if (here.id === 'root') return;
+    $('folderPicker').hidden = true;
+    try {
+      await saveSettings({ libraryFolder: { id: here.id, name: here.name } });
+      renderFolderBar();
+      const added = await scanFolder({ force: true });
+      toast(added ? `Added ${added} book${added === 1 ? '' : 's'} from “${here.name}”` : `Watching “${here.name}”. New books you put there will show up here and in the app.`, 6000);
+    } catch (e) { toast('Couldn’t save the folder: ' + (e.message || e), 6000); }
+  });
+  $('chooseFolder').onclick = () => act(openPicker);
+
   // ---- views -------------------------------------------------------------------------
   function show(v) {
     view = v;
@@ -373,6 +596,7 @@ const BD = (() => {
   }
 
   function renderLibrary() {
+    renderFolderBar();
     const sorted = [...books].sort((a, b) => (progress[b.id]?.lastPlayedAt || b.addedAt || 0) - (progress[a.id]?.lastPlayedAt || a.addedAt || 0));
     const cont = sorted.find((b) => { const p = progress[b.id]; return p && !p.finished && p.lastPlayedAt > 0; });
     const box = $('continue'); box.replaceChildren();
@@ -406,7 +630,7 @@ const BD = (() => {
       grid.append(tile);
     }
     $('empty').hidden = shown.length > 0;
-    if (!shown.length) $('empty').textContent = books.length ? 'Nothing here yet.' : 'No books yet. Add some in the Book Driver app.';
+    if (!shown.length) $('empty').textContent = books.length ? 'Nothing here yet.' : 'No books yet. Choose your audiobooks folder above, or add books in the app.';
   }
 
   function renderPlayerStatic() {
@@ -644,13 +868,10 @@ const BD = (() => {
       $('account').textContent = (email || '?')[0].toUpperCase();
       $('menuEmail').textContent = email;
       progress = mergeProgress(store.get('progress', {}), {});
-      const { hasLibrary } = await loadAll();
+      await loadAll();
       renderLibrary();
       show('library');
-      if (!hasLibrary) {
-        $('empty').hidden = false;
-        $('empty').textContent = 'Your library isn’t in Drive yet. Update the Book Driver app to 0.3.0 or newer and open it once, then refresh.';
-      }
+      scanFolder();
     } catch (e) { toast(e.message || String(e), 6000); }
   }
 
@@ -672,11 +893,12 @@ const BD = (() => {
   $('refresh').onclick = () => act(async () => {
     $('menu').hidden = true;
     try {
-      const { hasLibrary } = await loadAll();
+      await loadAll();
       renderLibrary();
-      toast(hasLibrary
-        ? `${books.length} book${books.length === 1 ? '' : 's'} · the app last synced the library ${ago(librarySavedAt)}. Books you just added appear after the app has synced.`
-        : 'No library in Drive yet. Open the Book Driver app (0.3.0 or newer) to upload it.', 8000);
+      const added = await scanFolder({ force: true });
+      toast(settings.libraryFolder
+        ? `${books.length} book${books.length === 1 ? '' : 's'}${added ? ` · ${added} new from “${settings.libraryFolder.name}”` : ` · nothing new in “${settings.libraryFolder.name}”`}`
+        : `${books.length} book${books.length === 1 ? '' : 's'} · choose an audiobooks folder to add books straight from Drive`, 6000);
     } catch (e) { toast('Couldn’t refresh: ' + (e.message || e), 8000); }
   });
   $('signout').onclick = signOut;
@@ -740,7 +962,7 @@ const BD = (() => {
     else pull();
   });
   window.addEventListener('pagehide', () => { if (cur && !audio.paused) saveProgress({ keepalive: true }); });
-  window.addEventListener('focus', () => pull());
+  window.addEventListener('focus', () => { pull().then(() => scanFolder()); });
 
   renderSheet();
   const api_ = { gsiLoaded, gsiFailed };

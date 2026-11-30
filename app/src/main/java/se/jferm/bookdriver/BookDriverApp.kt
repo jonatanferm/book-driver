@@ -10,6 +10,7 @@ import se.jferm.bookdriver.data.LibraryRepository
 import se.jferm.bookdriver.data.Settings
 import se.jferm.bookdriver.drive.BookImporter
 import se.jferm.bookdriver.drive.DriveApi
+import se.jferm.bookdriver.drive.FolderWatch
 import se.jferm.bookdriver.drive.LibrarySync
 import se.jferm.bookdriver.drive.ProgressSync
 import se.jferm.bookdriver.drive.buildDriveHttpClient
@@ -35,6 +36,8 @@ class BookDriverApp : Application() {
         private set
     lateinit var librarySync: LibrarySync
         private set
+    lateinit var folderWatch: FolderWatch
+        private set
     lateinit var sleepTimer: SleepTimer
         private set
 
@@ -48,6 +51,7 @@ class BookDriverApp : Application() {
         importer = BookImporter(drive, library, appScope)
         progressSync = ProgressSync(drive, library, appScope)
         librarySync = LibrarySync(drive, library, appScope)
+        folderWatch = FolderWatch(drive, auth, importer)
         library.onLibraryChanged = { if (auth.account.value != null) librarySync.schedule() }
         sleepTimer = SleepTimer(this, settings)
     }

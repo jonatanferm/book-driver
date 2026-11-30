@@ -29,7 +29,8 @@ class NotAuthorizedException(msg: String) : java.io.IOException(msg)
  * silently once the user has granted the scopes, and clearToken() forces a new one.
  *
  * Three kinds of request:
- *  - connect: drive.file + drive.appdata, with account chooser (the "sign in" button)
+ *  - connect: drive.file + drive.appdata + drive.readonly, with account chooser
+ *    (drive.readonly only finds books in the audiobooks folder; it can be left unticked)
  *  - picker:  drive.file ONLY (Picker rule) + trigger_onepick → Google's Drive picker UI
  *  - token:   same scopes as connect, silent, used by OkHttp for every API/media call
  */
@@ -38,7 +39,9 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
     companion object {
         const val SCOPE_FILE = "https://www.googleapis.com/auth/drive.file"
         const val SCOPE_APPDATA = "https://www.googleapis.com/auth/drive.appdata"
+        const val SCOPE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
         private const val KEY_ACCOUNT = "account_email"
+        private const val KEY_CAN_READ = "can_read_drive"
         private const val TOKEN_TTL_MS = 45 * 60 * 1000L // access tokens live ~60 min
         private const val TAG = "auth"
     }
@@ -51,7 +54,19 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
     @Volatile private var cachedToken: String? = null
     @Volatile private var cachedAt = 0L
 
-    private val sessionScopes = listOf(Scope(SCOPE_FILE), Scope(SCOPE_APPDATA))
+    private val coreScopes = listOf(Scope(SCOPE_FILE), Scope(SCOPE_APPDATA))
+    private val allScopes = coreScopes + Scope(SCOPE_READONLY)
+
+    /** Whether "see your Drive files" is granted: needed to find books in the audiobooks folder. */
+    private val _canReadDrive = MutableStateFlow(prefs.getBoolean(KEY_CAN_READ, false))
+    val canReadDrive: StateFlow<Boolean> = _canReadDrive
+
+    private fun setCanReadDrive(v: Boolean) {
+        if (_canReadDrive.value == v) return
+        _canReadDrive.value = v
+        prefs.edit { putBoolean(KEY_CAN_READ, v) }
+        DiagLog.i(TAG, "read access to Drive: $v")
+    }
 
     private fun androidAccount(): Account? = _account.value?.let { Account(it, "com.google") }
 
@@ -59,9 +74,16 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
 
     fun connectRequest(): AuthorizationRequest =
         AuthorizationRequest.builder()
-            .setRequestedScopes(sessionScopes)
+            .setRequestedScopes(allScopes)
             .setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
             .build()
+
+    /** Ask the signed-in account for the folder permission too. */
+    fun folderRequest(): AuthorizationRequest {
+        val b = AuthorizationRequest.builder().setRequestedScopes(allScopes)
+        androidAccount()?.let { b.setAccount(it) }
+        return b.build()
+    }
 
     fun pickerRequest(allowFolders: Boolean): AuthorizationRequest {
         val b = AuthorizationRequest.builder()
@@ -79,9 +101,9 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
         return b.build()
     }
 
-    private fun tokenRequest(): AuthorizationRequest {
+    private fun tokenRequest(withRead: Boolean): AuthorizationRequest {
         val b = AuthorizationRequest.builder()
-            .setRequestedScopes(sessionScopes)
+            .setRequestedScopes(if (withRead) allScopes else coreScopes)
         androidAccount()?.let { b.setAccount(it) }
         return b.build()
     }
@@ -106,10 +128,11 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
         if (params != null && !params.isEmpty) {
             DiagLog.i(TAG, "tokenResponseParams keys=${params.keySet()}")
         }
-        // Only cache tokens that carry both scopes; picker tokens are drive.file-only.
+        // Only cache tokens that carry the core scopes; picker tokens are drive.file-only.
         if (result.grantedScopes.containsAll(listOf(SCOPE_FILE, SCOPE_APPDATA))) {
             cachedToken = result.accessToken
             cachedAt = System.currentTimeMillis()
+            setCanReadDrive(SCOPE_READONLY in result.grantedScopes)
         }
         @Suppress("DEPRECATION")
         val picked = params?.get("picked_file_ids")?.toString().orEmpty()
@@ -131,7 +154,7 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
                 client.revokeAccess(
                     RevokeAccessRequest.builder()
                         .setAccount(acct)
-                        .setScopes(listOf(Scope(SCOPE_FILE), Scope(SCOPE_APPDATA)))
+                        .setScopes(allScopes)
                         .build()
                 ).await()
                 DiagLog.i(TAG, "revoked access for ${acct.name}")
@@ -140,6 +163,7 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
             DiagLog.e(TAG, "revoke failed", t)
         }
         cachedToken = null
+        setCanReadDrive(false)
         prefs.edit { remove(KEY_ACCOUNT) }
         _account.value = null
     }
@@ -156,7 +180,13 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
     @Synchronized
     private fun refreshBlocking(): String {
         cachedToken?.let { if (System.currentTimeMillis() - cachedAt < TOKEN_TTL_MS) return it }
-        val result = Tasks.await(client.authorize(tokenRequest()), 30, TimeUnit.SECONDS)
+        // With the folder permission if we have it. If it was taken away, carry on without it,
+        // so playback and sync keep working; the folder banner asks for it again.
+        var result = Tasks.await(client.authorize(tokenRequest(withRead = _canReadDrive.value)), 30, TimeUnit.SECONDS)
+        if (result.hasResolution() && _canReadDrive.value) {
+            setCanReadDrive(false)
+            result = Tasks.await(client.authorize(tokenRequest(withRead = false)), 30, TimeUnit.SECONDS)
+        }
         if (result.hasResolution()) {
             throw NotAuthorizedException("Needs user interaction — tap Connect")
         }

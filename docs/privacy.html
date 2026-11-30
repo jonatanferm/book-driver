@@ -17,7 +17,7 @@
 <main class="doc">
   <p class="overline">Legal</p>
   <h1>Privacy Policy</h1>
-  <p class="meta">Effective 30 October 2026</p>
+  <p class="meta">Effective 30 November 2026</p>
 
   <p class="lead">Book Driver is a free, open-source Android app and web player that plays audiobooks stored in your own Google Drive. It has no servers, no accounts of its own, no ads and no analytics. Your files go straight from Google to your phone.</p>
 
@@ -27,17 +27,18 @@
   <h2>The short version</h2>
   <ul>
     <li>The developer never receives your data. There is no Book Driver server to send it to.</li>
-    <li>Book Driver can only open the Drive files <strong>you pick</strong>, plus a hidden folder it uses to remember your library and your place.</li>
+    <li>Book Driver opens the audiobooks <strong>you pick</strong>, and the ones in the <strong>audiobooks folder you choose</strong>, plus a hidden folder it uses to remember your library and your place. It doesn't look anywhere else in your Drive.</li>
     <li>Everything else stays on your phone and is deleted when you sign out or uninstall.</li>
   </ul>
 
   <h2>Google account and Drive access</h2>
-  <p>You sign in with Google. Book Driver asks for two permissions:</p>
+  <p>You sign in with Google. Book Driver asks for three permissions:</p>
   <table>
     <thead><tr><th>Permission</th><th>What the app does with it</th></tr></thead>
     <tbody>
       <tr><td><code>drive.file</code></td><td>Opens the audiobook files you select in the Google Drive picker: reads their names, sizes, chapter marks, tags and cover art, and streams their audio. It cannot see, change or delete any other file in your Drive.</td></tr>
-      <tr><td><code>drive.appdata</code></td><td>Keeps a few files in a hidden folder that only Book Driver can access: <code>progress.json</code> (your listening position in each book), <code>library.json</code> (the list of books you added, with their titles, authors, chapters and durations) and a copy of each book's cover art. They let your library and progress follow you to a new phone and to the web player.</td></tr>
+      <tr><td><code>drive.readonly</code></td><td>Lets Book Driver find books in the <strong>audiobooks folder you choose</strong> in the web player, so books you put there show up without picking them. It lists that folder and its subfolders and reads the audio files in it the same way as files you pick. Google's permission would allow reading any file in your Drive, but Book Driver only ever looks in that one folder, never changes or deletes anything, and works without this permission (you then pick books instead). You can leave it unticked when Google asks.</td></tr>
+      <tr><td><code>drive.appdata</code></td><td>Keeps a few files in a hidden folder that only Book Driver can access: <code>progress.json</code> (your listening position in each book), <code>library.json</code> (the list of books you added, with their titles, authors, chapters and durations), <code>settings.json</code> (which audiobooks folder you chose) and a copy of each book's cover art. They let your library and progress follow you to a new phone and to the web player.</td></tr>
     </tbody>
   </table>
   <p>The app also reads your account's email address from Google Drive so it can show which account is signed in and keep libraries from different accounts apart. Sign-in is handled by Google Play services. Book Driver never sees your Google password.</p>
@@ -58,6 +59,7 @@
     <li>Sign-in uses Google's sign-in script from <code>accounts.google.com</code>, covered by the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>. It asks for the same two permissions as the app.</li>
     <li>Your access token is kept only in the page's memory, and in the memory of a small background script (a service worker) that attaches it to audio requests sent to Google Drive. It's gone when you close the tab.</li>
     <li>The page saves your email address (to offer "Continue as …" next time), your playback speed and a copy of your listening progress in the browser's local storage. Nothing else, and no cookies of our own.</li>
+    <li>When you choose an audiobooks folder, the page checks it for new books and reads their chapters, tags and cover art in your browser, then adds them to your library in the hidden folder.</li>
     <li>Audio streams straight from Google Drive to your browser. Your progress is written back to the same hidden <code>progress.json</code> the app uses.</li>
   </ul>
   <p><strong>Sign out</strong> in the web player's account menu clears all of this from that browser. It doesn't revoke the app's access; do that from your Google Account (below).</p>
