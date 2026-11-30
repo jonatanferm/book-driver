@@ -65,11 +65,23 @@ class ProgressSync(
     }
 
     private suspend fun pull(): Map<String, Progress> {
-        val f = drive.findAppDataFile(FILE_NAME) ?: return emptyMap()
-        fileId = f.id
-        val text = drive.downloadText(f.id)
-        return runCatching { json.decodeFromString(ProgressFile.serializer(), text).books }
-            .getOrElse { emptyMap() } // older spike format or junk: start fresh
+        val copies = drive.findAppDataFiles(FILE_NAME)
+        if (copies.isEmpty()) return emptyMap()
+        fileId = copies.first().id
+        // Normally one file. If two devices ever created it at once, merge every copy (newest
+        // entry per book wins), keep the newest file and drop the rest.
+        val merged = HashMap<String, Progress>()
+        for (f in copies) {
+            val books = runCatching { json.decodeFromString(ProgressFile.serializer(), drive.downloadText(f.id)).books }
+                .getOrElse { emptyMap() } // older spike format or junk
+            books.forEach { (id, p) -> if ((merged[id]?.updatedAt ?: -1) < p.updatedAt) merged[id] = p }
+        }
+        if (copies.size > 1) {
+            DiagLog.i(TAG, "found ${copies.size} copies of $FILE_NAME in Drive, merging into one")
+            copies.drop(1).forEach { runCatching { drive.delete(it.id) } }
+            push(merged) // so the kept copy holds everything before the others are gone
+        }
+        return merged
     }
 
     private suspend fun push(map: Map<String, Progress>) {

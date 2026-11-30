@@ -18,6 +18,8 @@ data class DriveFile(
     val mimeType: String,
     val size: Long?,
     val parents: List<String>,
+    /** RFC 3339, so it sorts as text. Only requested for the hidden app folder. */
+    val modifiedTime: String? = null,
 ) {
     val isFolder get() = mimeType == DriveApi.FOLDER_MIME
     val isAudio get() = mimeType.startsWith("audio/") || mimeType == "video/mp4" ||
@@ -38,7 +40,7 @@ class DriveApi(val http: OkHttpClient) {
         const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private const val BASE = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD = "https://www.googleapis.com/upload/drive/v3"
-        private const val FILE_FIELDS = "id,name,mimeType,size,parents"
+        private const val FILE_FIELDS = "id,name,mimeType,size,parents,modifiedTime"
     }
 
     fun mediaUrl(fileId: String) = "$BASE/files/$fileId?alt=media"
@@ -115,8 +117,11 @@ class DriveApi(val http: OkHttpClient) {
 
     // ---- appDataFolder (hidden per-app storage in the user's own Drive) ----------------
 
-    suspend fun findAppDataFile(name: String): DriveFile? =
-        list("name = '${name.replace("'", "\\'")}'", space = "appDataFolder").firstOrNull()
+    suspend fun findAppDataFile(name: String): DriveFile? = findAppDataFiles(name).firstOrNull()
+
+    /** All copies of a file in the hidden app folder, newest first (there should be one). */
+    suspend fun findAppDataFiles(name: String): List<DriveFile> =
+        list("name = '${name.replace("'", "\\'")}'", space = "appDataFolder").sortedByDescending { it.modifiedTime ?: "" }
 
     /** Every file in the hidden app folder, in one request (covers, library.json, progress.json). */
     suspend fun listAppData(): List<DriveFile> = list("trashed = false", space = "appDataFolder")
@@ -183,6 +188,7 @@ class DriveApi(val http: OkHttpClient) {
             mimeType = o.optString("mimeType"),
             size = if (o.has("size")) o.optString("size").toLongOrNull() else null,
             parents = (0 until (parents?.length() ?: 0)).map { parents!!.getString(it) },
+            modifiedTime = o.optString("modifiedTime").ifEmpty { null },
         )
     }
 }

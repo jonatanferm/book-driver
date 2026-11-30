@@ -211,6 +211,7 @@ class MainActivity : ComponentActivity() {
                             SettingsActions(
                                 onSwitchAccount = { vm.showSheet(Sheet.None); startAuth(AuthKind.CONNECT) },
                                 onSignOut = vm::signOut,
+                                onSyncNow = vm::syncNowFromSettings,
                                 onCopyDiagnostics = {
                                     getSystemService(ClipboardManager::class.java)
                                         .setPrimaryClip(ClipData.newPlainText("Book Driver log", vm.copyDiagnostics()))

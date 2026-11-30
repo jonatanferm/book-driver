@@ -162,6 +162,7 @@ class SettingsActions(
     val onSwitchAccount: () -> Unit,
     val onSignOut: () -> Unit,
     val onCopyDiagnostics: () -> Unit,
+    val onSyncNow: () -> Unit,
     val onSmartRewind: (Boolean) -> Unit,
     val onSkipSilence: (Boolean) -> Unit,
     val onPauseForOtherSounds: (Boolean) -> Unit,
@@ -188,6 +189,11 @@ fun SettingsSheet(account: String?, smartRewind: Boolean, skipSilence: Boolean, 
                 SettingButton("Switch account", BdIcons.ChevronRight, Modifier.weight(1f), actions.onSwitchAccount)
                 SettingButton("Sign out", BdIcons.Logout, Modifier.weight(1f), actions.onSignOut)
             }
+            SettingButton("Sync with Drive now", BdIcons.Check, Modifier.fillMaxWidth(), actions.onSyncNow)
+            Text(
+                "Your library and progress sync by themselves. This does it right away and says what happened.",
+                style = Type.small, color = BD.Muted,
+            )
             HorizontalDivider(color = BD.Line)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SectionLabel("Listening")

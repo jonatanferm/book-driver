@@ -59,8 +59,11 @@ class LibrarySync(
     private val mutex = Mutex()
     private var pending: Job? = null
 
-    suspend fun syncNow() = mutex.withLock {
-        runCatching { sync() }.onFailure { DiagLog.e(TAG, "library sync failed", it) }
+    /** Sync and say what happened, e.g. "12 books in Drive, 2 sent". */
+    suspend fun syncNow(): String = mutex.withLock {
+        runCatching { sync() }
+            .onFailure { DiagLog.e(TAG, "library sync failed", it) }
+            .getOrElse { "Library sync failed: ${it.message ?: it.javaClass.simpleName}" }
     }
 
     /** Coalesce bursts of local changes (an import updates a book several times). */
@@ -74,12 +77,16 @@ class LibrarySync(
 
     fun reset() { pending?.cancel() }
 
-    private suspend fun sync() {
+    private suspend fun sync(): String {
         val files = drive.listAppData()
-        val libFile = files.firstOrNull { it.name == FILE_NAME }
-        val remote = libFile?.let { f ->
-            runCatching { json.decodeFromString(LibraryFile.serializer(), drive.downloadText(f.id)).books }.getOrNull()
-        } ?: emptyMap()
+        // Normally one library.json. If there are several, merge them all and keep the newest.
+        val copies = files.filter { it.name == FILE_NAME }.sortedByDescending { it.modifiedTime ?: "" }
+        val libFile = copies.firstOrNull()
+        var remote: Map<String, LibraryEntry> = emptyMap()
+        for (f in copies) {
+            val books = runCatching { json.decodeFromString(LibraryFile.serializer(), drive.downloadText(f.id)).books }.getOrNull() ?: continue
+            remote = mergeLibrary(remote, books).first
+        }
 
         // Merge: newest entry per book id wins. Books still importing here stay local.
         val local = buildMap {
@@ -98,13 +105,26 @@ class LibrarySync(
         }
         if (pulled > 0) DiagLog.i(TAG, "applied $pulled change(s) from Drive")
 
-        if (merged != remote) {
+        val sent = (merged.keys - remote.keys).size + merged.count { (id, e) -> remote[id] != null && remote[id] != e }
+        if (merged != remote || copies.size > 1) {
             val text = json.encodeToString(LibraryFile.serializer(), LibraryFile(books = merged))
             if (libFile == null) drive.createAppDataFile(FILE_NAME, text) else drive.updateFileContent(libFile.id, text)
             DiagLog.i(TAG, "saved library to Drive: ${merged.count { it.value.book != null }} book(s)")
+            if (copies.size > 1) {
+                DiagLog.i(TAG, "removed ${copies.size - 1} extra copy/copies of $FILE_NAME")
+                copies.drop(1).forEach { runCatching { drive.delete(it.id) } }
+            }
         }
 
         syncCovers(files, merged)
+        val inDrive = merged.count { it.value.book != null }
+        val importing = repo.books.value.count { it.status == ImportStatus.IMPORTING }
+        return buildString {
+            append("$inDrive book${if (inDrive == 1) "" else "s"} in Drive")
+            if (sent > 0) append(", $sent change${if (sent == 1) "" else "s"} sent")
+            if (pulled > 0) append(", $pulled received")
+            if (importing > 0) append(" · $importing still importing")
+        }
     }
 
     private suspend fun syncCovers(files: List<DriveFile>, merged: Map<String, LibraryEntry>) {

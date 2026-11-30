@@ -182,6 +182,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { syncWithDrive() }
     }
 
+    /** Settings → Sync now: same as coming back to the app, but always, and says what happened. */
+    fun syncNowFromSettings() {
+        if (auth.account.value == null) { _toast.value = "Sign in first"; return }
+        _toast.value = "Syncing with Drive…"
+        viewModelScope.launch {
+            val before = library.progress.value
+            deps.progressSync.syncNow()
+            val summary = deps.librarySync.syncNow()
+            followRemoteProgress(before)
+            lastForegroundSync = System.currentTimeMillis()
+            _toast.value = summary
+        }
+    }
+
     private suspend fun syncWithDrive() {
         val before = library.progress.value
         deps.progressSync.syncNow()
