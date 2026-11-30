@@ -12,8 +12,16 @@
 
 const BD = (() => {
   const CLIENT_ID = '1007063070283-jcrvnps2mf5inu5gd5bd5fktnm86fh8f.apps.googleusercontent.com';
-  // drive.readonly: to find books in the audiobooks folder you choose (files you add straight to Drive).
-  const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.readonly';
+  // The audiobooks folder needs drive.readonly, a restricted scope that's waiting on Google's
+  // verification. Until then it's off, and books are added by picking files (drive.file).
+  const FOLDER_SYNC = false;
+  const SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata' +
+    (FOLDER_SYNC ? ' https://www.googleapis.com/auth/drive.readonly' : '');
+  // Google Picker for "Add books": a browser API key (restricted to this site and the Picker
+  // API, so it's fine in public code) and the Cloud project number, which makes picked files
+  // available to Book Driver, the app included.
+  const PICKER_API_KEY = 'AIzaSyBOQpSIiVjdilcQ-BNUGTPvXVMeVnpnois';
+  const PROJECT_NUMBER = '1007063070283';
   const API = 'https://www.googleapis.com/drive/v3';
   const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
   const SAVE_EVERY_MS = 30_000;
@@ -155,7 +163,8 @@ const BD = (() => {
         if (resp.error) { p && p.reject(new Error(resp.error)); return; }
         // Google lets people untick single permissions. The library needs the first two; the
         // third only matters for the audiobooks folder, which asks for it when you use it.
-        const [fileScope, appScope, readScope] = SCOPES.split(' ');
+        const [fileScope, appScope] = SCOPES.split(' ');
+        const readScope = 'https://www.googleapis.com/auth/drive.readonly';
         if (![fileScope, appScope].every((s) => google.accounts.oauth2.hasGrantedAllScopes(resp, s))) {
           p && p.reject(new Error('Book Driver needs its Drive permissions to find your library.'));
           return;
@@ -448,7 +457,7 @@ const BD = (() => {
   function scanFolder({ force = false } = {}) {
     if (scanning) return scanning;
     const folder = settings.libraryFolder;
-    if (!folder || !token || !canReadDrive || (!force && Date.now() - lastScanAt < 120_000)) { renderFolderBar(); return Promise.resolve(0); }
+    if (!FOLDER_SYNC || !folder || !token || !canReadDrive || (!force && Date.now() - lastScanAt < 120_000)) { renderFolderBar(); return Promise.resolve(0); }
     scanning = (async () => {
       let added = 0;
       try {
@@ -498,6 +507,15 @@ const BD = (() => {
 
   function renderFolderBar() {
     const bar = $('folderBar'); bar.replaceChildren();
+    if (!FOLDER_SYNC) {
+      const line = el('div', 'folder-line');
+      const add = el('button', 'btn primary add-btn', '+ Add books');
+      add.onclick = () => act(addBooks);
+      line.append(add);
+      if (scanStatus) line.append(el('span', null, scanStatus));
+      bar.append(line);
+      return;
+    }
     const folder = settings.libraryFolder;
     if (folder && !canReadDrive && token) {
       const card = el('div', 'folder-card');
@@ -582,6 +600,81 @@ const BD = (() => {
     } catch (e) { toast('Couldn’t save the folder: ' + (e.message || e), 6000); }
   });
   $('chooseFolder').onclick = () => act(openPicker);
+  $('chooseFolder').hidden = !FOLDER_SYNC;
+
+  // ---- "Add books": Google's Drive picker, files one by one ----------------------------
+  let pickerLoaded = null;
+  function loadPicker() {
+    if (!pickerLoaded) pickerLoaded = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://apis.google.com/js/api.js';
+      s.onload = () => gapi.load('picker', { callback: resolve, onerror: () => reject(new Error('Couldn’t load Google’s file picker.')) });
+      s.onerror = () => { pickerLoaded = null; reject(new Error('Couldn’t load Google’s file picker. An ad blocker may be blocking apis.google.com.')); };
+      document.head.append(s);
+    });
+    return pickerLoaded;
+  }
+
+  async function addBooks() {
+    if (!PICKER_API_KEY) { toast('Adding books here isn’t set up yet (the picker needs its API key). Add them in the app for now.', 7000); return; }
+    await loadPicker();
+    const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
+      .setIncludeFolders(true).setSelectFolderEnabled(false).setMode(google.picker.DocsViewMode.LIST);
+    new google.picker.PickerBuilder()
+      .addView(view)
+      .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+      .setOAuthToken(token).setDeveloperKey(PICKER_API_KEY).setAppId(PROJECT_NUMBER)
+      .setTitle('Pick audiobook files (.m4b, or the MP3s of a book)')
+      .setCallback((data) => {
+        if (data.action === google.picker.Action.PICKED) importPicked(data.docs.map((d) => d.id));
+      })
+      .build().setVisible(true);
+  }
+
+  /** Same as picking files in the app: each .m4b is a book; other files from one folder make one book. */
+  async function importPicked(ids) {
+    let added = 0, already = 0, notAudio = 0;
+    try {
+      setScanStatus('Reading the files you picked…');
+      const picked = [];
+      for (const id of ids) {
+        const f = await (await api(`/files/${encodeURIComponent(id)}?fields=id,name,mimeType,size,parents&supportsAllDrives=true`, { fresh: true })).json();
+        if (!BDImport.isAudio(f)) notAudio++; else picked.push(f);
+      }
+      await loadAll(); // freshest library, so a book the app just added isn't added twice
+      const known = new Set();
+      for (const e of Object.values(libraryEntries)) if (e && e.book) e.book.tracks.forEach((t) => known.add(t.fileId));
+      const fresh = picked.filter((f) => !known.has(f.id));
+      already = picked.length - fresh.length;
+      const groups = BDImport.groupFiles(fresh);
+      const parentNames = {};
+      for (const [i, g] of groups.entries()) {
+        setScanStatus(`Adding ${groups.length} book${groups.length === 1 ? '' : 's'} (${i + 1}/${groups.length})…`);
+        try {
+          // Like the app: the folder name can be the series. (Only readable if Drive lets us.)
+          const parent = g[0].parents && g[0].parents[0];
+          if (parent && !(parent in parentNames)) {
+            parentNames[parent] = await api(`/files/${encodeURIComponent(parent)}?fields=name`, { fresh: true })
+              .then((r) => r.json()).then((j) => j.name).catch(() => null);
+          }
+          const { book, cover } = await BDImport.buildBook(g, openSource, parent ? parentNames[parent] : null);
+          if (cover && !files[`cover-${book.id}.img`]) {
+            files[`cover-${book.id}.img`] = await createAppDataFile(`cover-${book.id}.img`, new Blob([cover], { type: 'image/jpeg' }));
+          }
+          await addToLibrary(book);
+          added++;
+          renderLibrary();
+        } catch (e) { console.warn('could not add', g.map((f) => f.name), e); }
+      }
+    } catch (e) {
+      toast('Couldn’t add those files: ' + (e.message || e), 7000);
+    } finally { setScanStatus(''); }
+    const parts = [];
+    if (added) parts.push(`Added ${added} book${added === 1 ? '' : 's'}`);
+    if (already) parts.push(`${already} file${already === 1 ? ' was' : 's were'} already in your library`);
+    if (notAudio) parts.push(`skipped ${notAudio} that ${notAudio === 1 ? 'isn’t' : 'aren’t'} audio`);
+    if (parts.length) toast(parts.join(' · '), 6000);
+  }
 
   // ---- views -------------------------------------------------------------------------
   function show(v) {
@@ -630,7 +723,7 @@ const BD = (() => {
       grid.append(tile);
     }
     $('empty').hidden = shown.length > 0;
-    if (!shown.length) $('empty').textContent = books.length ? 'Nothing here yet.' : 'No books yet. Choose your audiobooks folder above, or add books in the app.';
+    if (!shown.length) $('empty').textContent = books.length ? 'Nothing here yet.' : (FOLDER_SYNC ? 'No books yet. Choose your audiobooks folder above, or add books in the app.' : 'No books yet. Tap “Add books” to pick audiobooks from your Drive.');
   }
 
   function renderPlayerStatic() {
@@ -896,9 +989,9 @@ const BD = (() => {
       await loadAll();
       renderLibrary();
       const added = await scanFolder({ force: true });
-      toast(settings.libraryFolder
+      toast(FOLDER_SYNC && settings.libraryFolder
         ? `${books.length} book${books.length === 1 ? '' : 's'}${added ? ` · ${added} new from “${settings.libraryFolder.name}”` : ` · nothing new in “${settings.libraryFolder.name}”`}`
-        : `${books.length} book${books.length === 1 ? '' : 's'} · choose an audiobooks folder to add books straight from Drive`, 6000);
+        : `${books.length} book${books.length === 1 ? '' : 's'} in your library`, 6000);
     } catch (e) { toast('Couldn’t refresh: ' + (e.message || e), 8000); }
   });
   $('signout').onclick = signOut;

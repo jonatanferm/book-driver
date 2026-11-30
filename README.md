@@ -47,25 +47,27 @@ No Android phone at hand? The [web player](https://jonatanferm.github.io/book-dr
 
 ## Privacy
 
-Book Driver asks for three Google permissions:
+Book Driver asks for two Google permissions, with a third coming:
 
 | Scope | What it's used for |
 |---|---|
 | `drive.file` | The files **you pick** in the Drive picker. |
-| `drive.readonly` | Finding books in the **audiobooks folder you choose**, so books you drop there show up by themselves. Book Driver only looks in that folder and never changes anything. It's optional: untick it and you pick books instead. |
+| `drive.readonly` | *Coming with the audiobooks folder (not requested yet).* Finding books in the folder you choose, so books you drop there show up by themselves. Book Driver will only look in that folder, never change anything, and it will be optional. |
 | `drive.appdata` | A hidden folder only this app can read, for your library, progress and settings. |
 
 There is no Book Driver server and no analytics. Your Drive talks to your phone, that's it. Full details: [privacy policy](https://jonatanferm.github.io/book-driver/privacy.html).
 
 ## Adding books
 
-**Easiest: an audiobooks folder.** In the [web player](https://jonatanferm.github.io/book-driver/listen/), choose a Drive folder once (*Choose folder*, or *Audiobooks folder…* in the account menu). Anything you put in it or its subfolders, from Drive's own app, your computer or anywhere else, shows up in the web player and the app by themselves: they check the folder when you open them, and the web player's *Refresh library* checks right away. A book you remove stays removed even if its files are still in the folder.
+**In the web player:** tap **+ Add books** and pick files in Google's Drive picker. **In the app:** tap **+**, same picker. Books added on either side show up on both.
 
 - Every `.m4b` becomes its own book.
-- Other audio files (a folder of MP3 chapters) become one book per folder, in natural order (`2` before `10`).
-- A folder's name doubles as the series name for the book inside it, except for the audiobooks folder itself.
+- Other audio files (a folder of MP3 chapters) picked together become one book per folder, in natural order (`2` before `10`).
+- A folder's name doubles as the series name for the book inside it.
 
-**Or pick files in the app:** tap **+** and pick files in the Google Drive picker.
+**Coming: an audiobooks folder.** Choose a Drive folder once, and anything you put in it shows up by itself. It's built (behind `FOLDER_SYNC` in `docs/listen/app.js` and `Features.kt`) and waiting on Google's verification of the `drive.readonly` permission it needs.
+
+Picking tips:
 
 - **An `.m4b` file:** tap it. Each `.m4b` becomes its own book.
 - **A folder of chapter files:** open the folder, long-press the first file, then tap the rest. Files picked from the same folder become one book.

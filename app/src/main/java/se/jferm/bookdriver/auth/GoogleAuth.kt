@@ -55,7 +55,7 @@ class GoogleAuth(context: Context, private val prefs: SharedPreferences) {
     @Volatile private var cachedAt = 0L
 
     private val coreScopes = listOf(Scope(SCOPE_FILE), Scope(SCOPE_APPDATA))
-    private val allScopes = coreScopes + Scope(SCOPE_READONLY)
+    private val allScopes = if (se.jferm.bookdriver.Features.FOLDER_SYNC) coreScopes + Scope(SCOPE_READONLY) else coreScopes
 
     /** Whether "see your Drive files" is granted: needed to find books in the audiobooks folder. */
     private val _canReadDrive = MutableStateFlow(prefs.getBoolean(KEY_CAN_READ, false))

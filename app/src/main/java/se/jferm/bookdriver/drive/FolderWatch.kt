@@ -35,6 +35,7 @@ class FolderWatch(
 
     /** Read the shared settings, then look for new books. Returns how many were added. */
     suspend fun scan(): Int = mutex.withLock {
+        if (!se.jferm.bookdriver.Features.FOLDER_SYNC) return@withLock 0
         runCatching {
             val settings = drive.findAppDataFile(SETTINGS)?.let {
                 json.decodeFromString(SharedSettings.serializer(), drive.downloadText(it.id))

@@ -45,6 +45,7 @@ svg .fill { fill: currentColor; stroke: none; }
 .folder-card b { color: var(--text); display: block; font-size: 16px; margin-bottom: 2px; }
 .folder-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; flex-wrap: wrap; }
 .folder-line b { color: var(--text); font-weight: 600; }
+.add-btn { padding: 9px 18px; }
 .linkish { background: none; border: 0; color: var(--amber); padding: 0; font-weight: 600; }
 .picker { max-height: 86vh; display: flex; flex-direction: column; }
 .picker-hint { color: var(--muted); font-size: 14px; margin: 6px 0 10px; }
