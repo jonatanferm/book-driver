@@ -38,28 +38,42 @@ class KeepAliveNoise(private val enabled: () -> Boolean) : BaseAudioProcessor() 
         when {
             !enabled() -> out.put(src)
             inputAudioFormat.encoding == C.ENCODING_PCM_16BIT -> {
+                var x = seed
+                val mod = PEAK + 1
                 while (src.remaining() >= 2) {
-                    val s = src.short + noise()
-                    out.putShort(s.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+                    x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+                    val r1 = (x ushr 16) % mod
+                    x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+                    val r2 = (x ushr 16) % mod
+                    val s = src.short.toInt() + (r1 - r2)
+                    out.putShort(
+                        when {
+                            s < Short.MIN_VALUE -> Short.MIN_VALUE
+                            s > Short.MAX_VALUE -> Short.MAX_VALUE
+                            else -> s.toShort()
+                        }
+                    )
                 }
+                seed = x
                 if (src.hasRemaining()) out.put(src)
             }
             else -> {
-                while (src.remaining() >= 4) out.putFloat((src.float + noise() / 32768f).coerceIn(-1f, 1f))
+                var x = seed
+                val mod = PEAK + 1
+                val scale = 1f / 32768f
+                while (src.remaining() >= 4) {
+                    x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+                    val r1 = (x ushr 16) % mod
+                    x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+                    val r2 = (x ushr 16) % mod
+                    val f = src.float + (r1 - r2) * scale
+                    out.putFloat(if (f < -1f) -1f else if (f > 1f) 1f else f)
+                }
+                seed = x
                 if (src.hasRemaining()) out.put(src)
             }
         }
         out.flip()
-    }
-
-    /** Triangular noise in 16-bit units, peak ±[PEAK], RMS ≈ PEAK/√6 (≈ 33, about -60 dBFS). */
-    private fun noise(): Int = rand() - rand()
-
-    private fun rand(): Int {
-        var x = seed // xorshift32
-        x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
-        seed = x
-        return (x ushr 16) % (PEAK + 1)
     }
 
     companion object {

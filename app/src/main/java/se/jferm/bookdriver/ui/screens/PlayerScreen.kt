@@ -31,6 +31,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +62,7 @@ import se.jferm.bookdriver.ui.theme.Titling
 import se.jferm.bookdriver.ui.theme.Type
 import java.io.File
 
+@Immutable
 class PlayerActions(
     val onBack: () -> Unit,
     val onTogglePlay: () -> Unit,
@@ -119,7 +121,9 @@ fun PlayerScreen(
 
         Spacer(Modifier.height(20.dp))
         Text(book.title, fontFamily = Titling, fontWeight = FontWeight(800), fontSize = 28.sp, lineHeight = 30.sp, color = BD.Text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        val byline = listOfNotNull(book.author, book.series?.let { s -> book.seriesIndex?.let { "$s, Book $it" } ?: s }).joinToString(" · ")
+        val byline = remember(book.author, book.series, book.seriesIndex) {
+            listOfNotNull(book.author, book.series?.let { s -> book.seriesIndex?.let { "$s, Book $it" } ?: s }).joinToString(" · ")
+        }
         if (byline.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Text(byline, style = Type.body, color = BD.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -182,7 +186,9 @@ fun PlayerScreen(
 
         Spacer(Modifier.height(22.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val speedText = if (speed == speed.toInt().toFloat()) "${speed.toInt()}.0×" else "${"%.2f".format(speed).trimEnd('0')}×"
+            val speedText = remember(speed) {
+                if (speed == speed.toInt().toFloat()) "${speed.toInt()}.0×" else "${"%.2f".format(speed).trimEnd('0')}×"
+            }
             Tile("Speed", Modifier.weight(1f), actions.onSpeedSleep) {
                 Text(speedText, fontFamily = se.jferm.bookdriver.ui.theme.Condensed, fontWeight = FontWeight(800), fontSize = 18.sp, color = BD.Text)
             }

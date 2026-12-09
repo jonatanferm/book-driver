@@ -6,6 +6,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,6 +27,7 @@ class SleepTimer(context: Context, private val settings: Settings) {
 
     enum class Mode { OFF, MINUTES, END_OF_CHAPTER }
 
+    @Immutable
     data class State(val mode: Mode = Mode.OFF, val remainingMs: Long = 0, val chosenMinutes: Int = 0)
 
     private val _state = MutableStateFlow(State())
@@ -33,20 +35,24 @@ class SleepTimer(context: Context, private val settings: Settings) {
 
     private val sensors = context.getSystemService(SensorManager::class.java)
     private var player: BookPlayer? = null
+    private var scope: CoroutineScope? = null
     private var job: Job? = null
     private var shakeRegistered = false
 
     fun setMinutes(minutes: Int) {
         _state.value = State(Mode.MINUTES, minutes * 60_000L, minutes)
+        ensureRunning()
         DiagLog.i(TAG, "set $minutes min")
     }
 
     fun setEndOfChapter() {
         _state.value = State(Mode.END_OF_CHAPTER, 0)
+        ensureRunning()
         DiagLog.i(TAG, "set end of chapter")
     }
 
     fun cancel() {
+        stopTicker()
         _state.value = State()
         player?.exo?.volume = 1f
         unregisterShake()
@@ -55,24 +61,38 @@ class SleepTimer(context: Context, private val settings: Settings) {
     /** Called by the playback service while it runs. */
     fun attach(player: BookPlayer, scope: CoroutineScope) {
         this.player = player
-        job?.cancel()
-        job = scope.launch {
+        this.scope = scope
+        if (_state.value.mode != Mode.OFF) ensureRunning()
+    }
+
+    fun detach() {
+        stopTicker()
+        unregisterShake()
+        player = null
+        scope = null
+    }
+
+    /** Only run the 500 ms tick loop while a sleep timer is active (zero idle wakeups when off). */
+    private fun ensureRunning() {
+        if (job?.isActive == true) return
+        val p = player ?: return
+        val s = scope ?: return
+        job = s.launch {
             var last = SystemClock.elapsedRealtime()
-            while (isActive) {
+            while (isActive && _state.value.mode != Mode.OFF) {
                 delay(TICK_MS)
                 val now = SystemClock.elapsedRealtime()
                 val elapsed = now - last
                 last = now
-                tick(player, elapsed)
+                tick(p, elapsed)
             }
+            job = null
         }
     }
 
-    fun detach() {
+    private fun stopTicker() {
         job?.cancel()
         job = null
-        unregisterShake()
-        player = null
     }
 
     private fun tick(p: BookPlayer, elapsedMs: Long) {

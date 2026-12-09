@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -140,7 +141,67 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = stack.size > 1 || sheet != Sheet.None) { vm.back() }
 
                 val screen = stack.last()
-                val currentBook = playback.bookId?.let { id -> books.firstOrNull { it.id == id } }
+                val currentBook = remember(playback.bookId, books) {
+                    playback.bookId?.let { id -> books.firstOrNull { it.id == id } }
+                }
+
+                // Stable action holders so 250 ms playback ticks don't force unrelated composables to recompose.
+                val libraryActions = remember(vm) {
+                    LibraryActions(
+                        onPlay = { askForNotifications(); vm.play(it) },
+                        onOpenPlayer = { vm.open(Screen.Player) },
+                        onTogglePlay = vm::togglePlay,
+                        onAddBook = { vm.open(Screen.AddBook) },
+                        onSettings = { vm.showSheet(Sheet.Settings) },
+                        onRemove = vm::removeBook,
+                        onSetFinished = vm::setFinished,
+                        onRetry = vm::retryImport,
+                        onAllowFolder = { startAuth(AuthKind.FOLDER) },
+                    )
+                }
+                val playerActions = remember(vm) {
+                    PlayerActions(
+                        onBack = { vm.back() },
+                        onTogglePlay = vm::togglePlay,
+                        onSkipBack = { vm.skipBack() },
+                        onSkipForward = { vm.skipForward() },
+                        onPrevChapter = { vm.previousChapter() },
+                        onNextChapter = { vm.nextChapter() },
+                        onSeekInChapter = vm::seekInChapter,
+                        onChapters = { vm.open(Screen.Chapters) },
+                        onSpeedSleep = { vm.showSheet(Sheet.SpeedSleep) },
+                        onMarkFinished = { vm.currentBook()?.let { vm.setFinished(it.id, true) }; vm.back() },
+                    )
+                }
+                val speedSleepActions = remember(vm) {
+                    SpeedSleepActions(
+                        onSpeed = vm.settings::setSpeed,
+                        onSleepMinutes = vm.sleepTimer::setMinutes,
+                        onSleepEndOfChapter = vm.sleepTimer::setEndOfChapter,
+                        onSleepOff = vm.sleepTimer::cancel,
+                        onShake = vm.settings::setShakeToExtend,
+                        onSmartRewind = vm.settings::setSmartRewind,
+                        onSkipSilence = vm.settings::setSkipSilence,
+                        onDone = { vm.showSheet(Sheet.None) },
+                    )
+                }
+                val settingsActions = remember(vm) {
+                    SettingsActions(
+                        onSwitchAccount = { vm.showSheet(Sheet.None); startAuth(AuthKind.CONNECT) },
+                        onSignOut = vm::signOut,
+                        onSyncNow = vm::syncNowFromSettings,
+                        onCopyDiagnostics = {
+                            getSystemService(ClipboardManager::class.java)
+                                .setPrimaryClip(ClipData.newPlainText("Book Driver log", vm.copyDiagnostics()))
+                            Toast.makeText(this@MainActivity, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                        },
+                        onSmartRewind = vm.settings::setSmartRewind,
+                        onSkipSilence = vm.settings::setSkipSilence,
+                        onPauseForOtherSounds = vm.settings::setPauseForOtherSounds,
+                        onBluetoothKeepAlive = vm.settings::setBluetoothKeepAlive,
+                        onDismiss = { vm.showSheet(Sheet.None) },
+                    )
+                }
 
                 Box(Modifier.fillMaxSize().background(BD.Ink)) {
                     AnimatedContent(targetState = screen, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "screen") { s ->
@@ -148,35 +209,14 @@ class MainActivity : ComponentActivity() {
                             Screen.Welcome -> WelcomeScreen(onConnect = { startAuth(AuthKind.CONNECT) })
                             Screen.Library -> LibraryScreen(
                                 books, progress, playback, account, vm.coversDir,
-                                LibraryActions(
-                                    onPlay = { askForNotifications(); vm.play(it) },
-                                    onOpenPlayer = { vm.open(Screen.Player) },
-                                    onTogglePlay = vm::togglePlay,
-                                    onAddBook = { vm.open(Screen.AddBook) },
-                                    onSettings = { vm.showSheet(Sheet.Settings) },
-                                    onRemove = vm::removeBook,
-                                    onSetFinished = vm::setFinished,
-                                    onRetry = vm::retryImport,
-                                    onAllowFolder = { startAuth(AuthKind.FOLDER) },
-                                ),
+                                libraryActions,
                                 folderNeedsPermission = folderNeedsPermission,
                             )
                             Screen.Player -> if (currentBook == null) {
                                 LaunchedEffect(Unit) { kotlinx.coroutines.delay(1500); if (vm.currentBook() == null) vm.back() }
                             } else PlayerScreen(
                                 currentBook, playback, speed, sleep, vm.coversDir,
-                                PlayerActions(
-                                    onBack = { vm.back() },
-                                    onTogglePlay = vm::togglePlay,
-                                    onSkipBack = { vm.skipBack() },
-                                    onSkipForward = { vm.skipForward() },
-                                    onPrevChapter = { vm.previousChapter() },
-                                    onNextChapter = { vm.nextChapter() },
-                                    onSeekInChapter = vm::seekInChapter,
-                                    onChapters = { vm.open(Screen.Chapters) },
-                                    onSpeedSleep = { vm.showSheet(Sheet.SpeedSleep) },
-                                    onMarkFinished = { vm.setFinished(currentBook.id, true); vm.back() },
-                                ),
+                                playerActions,
                             )
                             Screen.Chapters -> if (currentBook == null) {
                                 LaunchedEffect(Unit) { kotlinx.coroutines.delay(1500); if (vm.currentBook() == null) vm.back() }
@@ -185,49 +225,31 @@ class MainActivity : ComponentActivity() {
                                 onBack = { vm.back() },
                                 onPick = { vm.seekToChapter(it); vm.back() },
                             )
-                            Screen.AddBook -> AddBookScreen(
-                                import = import,
-                                justAdded = import.bookIds.mapNotNull { id -> books.firstOrNull { it.id == id } },
-                                coversDir = vm.coversDir,
-                                onBack = { vm.back() },
-                                onPick = { startAuth(AuthKind.PICK) },
-                                onOpen = { askForNotifications(); vm.replaceAll(Screen.Library); vm.play(it) },
-                                onRetry = vm::retryImport,
-                            )
+                            Screen.AddBook -> {
+                                val justAdded = remember(import.bookIds, books) {
+                                    import.bookIds.mapNotNull { id -> books.firstOrNull { it.id == id } }
+                                }
+                                AddBookScreen(
+                                    import = import,
+                                    justAdded = justAdded,
+                                    coversDir = vm.coversDir,
+                                    onBack = { vm.back() },
+                                    onPick = { startAuth(AuthKind.PICK) },
+                                    onOpen = { askForNotifications(); vm.replaceAll(Screen.Library); vm.play(it) },
+                                    onRetry = vm::retryImport,
+                                )
+                            }
                         }
                     }
 
                     when (sheet) {
                         Sheet.SpeedSleep -> SpeedSleepSheet(
                             speed, sleep, shake, smartRewind, skipSilence,
-                            SpeedSleepActions(
-                                onSpeed = vm.settings::setSpeed,
-                                onSleepMinutes = vm.sleepTimer::setMinutes,
-                                onSleepEndOfChapter = vm.sleepTimer::setEndOfChapter,
-                                onSleepOff = vm.sleepTimer::cancel,
-                                onShake = vm.settings::setShakeToExtend,
-                                onSmartRewind = vm.settings::setSmartRewind,
-                                onSkipSilence = vm.settings::setSkipSilence,
-                                onDone = { vm.showSheet(Sheet.None) },
-                            ),
+                            speedSleepActions,
                         )
                         Sheet.Settings -> SettingsSheet(
                             account, smartRewind, skipSilence, pauseForSounds, btKeepAlive, version,
-                            SettingsActions(
-                                onSwitchAccount = { vm.showSheet(Sheet.None); startAuth(AuthKind.CONNECT) },
-                                onSignOut = vm::signOut,
-                                onSyncNow = vm::syncNowFromSettings,
-                                onCopyDiagnostics = {
-                                    getSystemService(ClipboardManager::class.java)
-                                        .setPrimaryClip(ClipData.newPlainText("Book Driver log", vm.copyDiagnostics()))
-                                    Toast.makeText(this@MainActivity, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-                                },
-                                onSmartRewind = vm.settings::setSmartRewind,
-                                onSkipSilence = vm.settings::setSkipSilence,
-                                onPauseForOtherSounds = vm.settings::setPauseForOtherSounds,
-                                onBluetoothKeepAlive = vm.settings::setBluetoothKeepAlive,
-                                onDismiss = { vm.showSheet(Sheet.None) },
-                            ),
+                            settingsActions,
                             folderName = watchedFolder?.name,
                         )
                         Sheet.None -> Unit

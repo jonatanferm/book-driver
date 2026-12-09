@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,16 +65,16 @@ fun ChaptersScreen(book: Book, playback: PlaybackUi, onBack: () -> Unit, onPick:
             ProgressLine(if (book.durationMs > 0) global.toFloat() / book.durationMs else 0f, Modifier.weight(1f), height = 4.dp)
             Text("${Library.formatDuration(book.durationMs - global)} left", style = Type.caption, color = BD.Muted)
         }
+        val rowShape = remember { RoundedCornerShape(14.dp) }
         LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            itemsIndexed(chapters) { i, ch ->
+            itemsIndexed(chapters, key = { i, _ -> i }) { i, ch ->
                 val start = book.chapterStartGlobal(i)
                 val end = book.chapterEndGlobal(i)
                 val isCurrent = i == current
                 val done = i < current
-                val shape = RoundedCornerShape(14.dp)
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = if (isCurrent) 60.dp else 52.dp).clip(shape)
-                        .then(if (isCurrent) Modifier.background(BD.AmberTint).border(1.dp, BD.AmberLine, shape) else Modifier)
+                    Modifier.fillMaxWidth().heightIn(min = if (isCurrent) 60.dp else 52.dp).clip(rowShape)
+                        .then(if (isCurrent) Modifier.background(BD.AmberTint).border(1.dp, BD.AmberLine, rowShape) else Modifier)
                         .clickable(onClickLabel = "Play ${ch.title}") { onPick(i) }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,

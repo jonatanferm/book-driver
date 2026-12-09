@@ -1,34 +1,36 @@
 package se.jferm.bookdriver
 
 import android.util.Log
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * On-screen + logcat diagnostics. The spike's whole point is to see what Drive actually
- * does, so everything interesting (auth results, HTTP codes, Range headers) lands here.
+ * On-screen + logcat diagnostics. Keeps a bounded ring buffer with O(1) append so
+ * frequent HTTP/playback logs don't copy lists on every line.
  */
 object DiagLog {
     private const val MAX_LINES = 500
     private val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-    private val _lines = MutableStateFlow<List<String>>(emptyList())
-    val lines: StateFlow<List<String>> = _lines
+    private val buf = ArrayDeque<String>(MAX_LINES)
 
     fun i(tag: String, msg: String) {
-        val ts = synchronized(fmt) { fmt.format(Date()) }
-        val line = "$ts [$tag] $msg"
+        val line = synchronized(buf) {
+            val ts = fmt.format(Date())
+            "$ts [$tag] $msg".also {
+                if (buf.size >= MAX_LINES) buf.removeFirst()
+                buf.addLast(it)
+            }
+        }
         Log.i("BookDriver", line)
-        _lines.update { (it + line).takeLast(MAX_LINES) }
     }
 
     fun e(tag: String, msg: String, t: Throwable? = null) =
         i(tag, "ERROR $msg${t?.let { ": ${it.javaClass.simpleName}: ${it.message}" } ?: ""}")
 
-    fun clear() = _lines.update { emptyList() }
+    fun clear() {
+        synchronized(buf) { buf.clear() }
+    }
 
-    fun dump(): String = _lines.value.joinToString("\n")
+    fun dump(): String = synchronized(buf) { buf.joinToString("\n") }
 }

@@ -37,6 +37,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +72,7 @@ import java.io.File
 
 private enum class Filter(val label: String) { All("All"), InProgress("In progress"), New("New"), Finished("Finished") }
 
+@Immutable
 class LibraryActions(
     val onPlay: (String) -> Unit,
     val onOpenPlayer: () -> Unit,
@@ -104,24 +106,30 @@ fun LibraryScreen(
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
 
-    val continueBook = books
-        .filter { b -> progress[b.id]?.let { !it.finished && it.lastPlayedAt > 0 } == true }
-        .maxByOrNull { progress[it.id]!!.lastPlayedAt }
+    val continueBook = remember(books, progress) {
+        books
+            .filter { b -> progress[b.id]?.let { !it.finished && it.lastPlayedAt > 0 } == true }
+            .maxByOrNull { progress[it.id]!!.lastPlayedAt }
+    }
 
-    val shown = books
-        .filter { b ->
-            val p = progress[b.id]
-            when (filter) {
-                Filter.All -> true
-                Filter.InProgress -> p != null && !p.finished && (p.positionMs > 0 || p.trackIndex > 0)
-                Filter.New -> p == null || (!p.finished && p.positionMs == 0L && p.trackIndex == 0)
-                Filter.Finished -> p?.finished == true
+    val shown = remember(books, progress, filter, query) {
+        books
+            .filter { b ->
+                val p = progress[b.id]
+                when (filter) {
+                    Filter.All -> true
+                    Filter.InProgress -> p != null && !p.finished && (p.positionMs > 0 || p.trackIndex > 0)
+                    Filter.New -> p == null || (!p.finished && p.positionMs == 0L && p.trackIndex == 0)
+                    Filter.Finished -> p?.finished == true
+                }
             }
-        }
-        .filter { query.isBlank() || it.title.contains(query, true) || it.author?.contains(query, true) == true || it.series?.contains(query, true) == true }
-        .sortedByDescending { progress[it.id]?.lastPlayedAt?.takeIf { t -> t > 0 } ?: it.addedAt }
+            .filter { query.isBlank() || it.title.contains(query, true) || it.author?.contains(query, true) == true || it.series?.contains(query, true) == true }
+            .sortedByDescending { progress[it.id]?.lastPlayedAt?.takeIf { t -> t > 0 } ?: it.addedAt }
+    }
 
-    val playingBook = playback.bookId?.let { id -> books.firstOrNull { it.id == id } }
+    val playingBook = remember(playback.bookId, books) {
+        playback.bookId?.let { id -> books.firstOrNull { it.id == id } }
+    }
 
     Box(Modifier.fillMaxSize().background(BD.Ink)) {
         LazyVerticalGrid(

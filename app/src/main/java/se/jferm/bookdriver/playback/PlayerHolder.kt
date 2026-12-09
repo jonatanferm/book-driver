@@ -9,6 +9,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -20,7 +21,10 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import okhttp3.OkHttpClient
+import se.jferm.bookdriver.DiagLog
 import se.jferm.bookdriver.data.Book
 import se.jferm.bookdriver.drive.DriveApi
 import java.io.File
@@ -31,6 +35,7 @@ object PlayerFactory {
     const val SKIP_BACK_MS = 10_000L
     const val SKIP_FORWARD_MS = 30_000L
     private const val CACHE_BYTES = 768L * 1024 * 1024
+    private const val LOAD_RETRY_COUNT = 8
 
     @Volatile private var cache: SimpleCache? = null
 
@@ -106,8 +111,10 @@ object PlayerFactory {
             .setCache(cache(context))
             .setUpstreamDataSourceFactory(OkHttpDataSource.Factory(http))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSource)
+            .setLoadErrorHandlingPolicy(StreamingErrorPolicy())
         return ExoPlayer.Builder(context, renderers)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes(pauseForOtherSounds), /* handleAudioFocus = */ true)
             .setLoadControl(loadControl())
             .setHandleAudioBecomingNoisy(true)
@@ -115,6 +122,23 @@ object PlayerFactory {
             .setSeekBackIncrementMs(SKIP_BACK_MS)
             .setSeekForwardIncrementMs(SKIP_FORWARD_MS)
             .build()
+    }
+
+    /**
+     * Rides out transient Drive/mobile stream resets in the background without stopping
+     * playback (Media3's default only retries 3 times over ~3 seconds).
+     */
+    private class StreamingErrorPolicy : DefaultLoadErrorHandlingPolicy(LOAD_RETRY_COUNT) {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            if (super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET) return C.TIME_UNSET
+            val err = loadErrorInfo.exception
+            if (err is HttpDataSource.InvalidResponseCodeException && err.responseCode in setOf(404, 410)) {
+                return C.TIME_UNSET
+            }
+            val delayMs = minOf(1_000L shl (loadErrorInfo.errorCount - 1).coerceAtMost(3), 8_000L)
+            DiagLog.i("playback", "load retry #${loadErrorInfo.errorCount} in ${delayMs}ms (${err.javaClass.simpleName}: ${err.message})")
+            return delayMs
+        }
     }
 }
 

@@ -3,10 +3,15 @@ package se.jferm.bookdriver.drive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -95,15 +100,19 @@ class LibrarySync(
             repo.removed.value.forEach { (id, at) -> put(id, LibraryEntry(null, at)) }
         }
         val (merged, remoteWins) = mergeLibrary(local, remote)
-        var pulled = 0
+        val upserts = mutableListOf<Book>()
+        val removals = mutableListOf<Pair<String, Long>>()
         for (id in remoteWins) {
             if (repo.book(id)?.status == ImportStatus.IMPORTING) continue
             val r = remote.getValue(id)
-            if (r.book != null) repo.applyRemoteBook(r.book.copy(coverFile = repo.book(id)?.coverFile))
-            else repo.applyRemoteRemoval(id, r.updatedAt)
-            pulled++
+            if (r.book != null) upserts += r.book.copy(coverFile = repo.book(id)?.coverFile)
+            else removals += id to r.updatedAt
         }
-        if (pulled > 0) DiagLog.i(TAG, "applied $pulled change(s) from Drive")
+        val pulled = upserts.size + removals.size
+        if (pulled > 0) {
+            repo.applyRemoteBatch(upserts, removals)
+            DiagLog.i(TAG, "applied $pulled change(s) from Drive")
+        }
 
         val sent = (merged.keys - remote.keys).size + merged.count { (id, e) -> remote[id] != null && remote[id] != e }
         if (merged != remote || copies.size > 1) {
@@ -130,27 +139,38 @@ class LibrarySync(
     private suspend fun syncCovers(files: List<DriveFile>, merged: Map<String, LibraryEntry>) {
         val remoteCovers = files.filter { it.name.startsWith(COVER_PREFIX) }
             .associateBy { it.name.removePrefix(COVER_PREFIX).removeSuffix(".img") }
-        for ((id, entry) in merged) {
-            val remoteCover = remoteCovers[id]
-            val book = repo.book(id)
-            when {
-                // Removed book: drop its cover from Drive too.
-                entry.book == null -> remoteCover?.let { runCatching { drive.delete(it.id) } }
-                // Cover only here: upload it.
-                book?.coverFile != null && remoteCover == null -> {
-                    val f = File(repo.coversDir, book.coverFile)
-                    if (f.exists()) runCatching {
-                        drive.createAppDataBinary(COVER_PREFIX + id + ".img", withContext(Dispatchers.IO) { f.readBytes() }, "image/jpeg")
-                    }.onFailure { DiagLog.e(TAG, "cover upload failed for $id", it) }
+        val gate = Semaphore(4)
+        coroutineScope {
+            merged.entries.map { (id, entry) ->
+                async {
+                    val remoteCover = remoteCovers[id]
+                    val book = repo.book(id)
+                    when {
+                        // Removed book: drop its cover from Drive too.
+                        entry.book == null -> remoteCover?.let {
+                            gate.withPermit { runCatching { drive.delete(it.id) } }
+                        }
+                        // Cover only here: upload it.
+                        book?.coverFile != null && remoteCover == null -> {
+                            val f = File(repo.coversDir, book.coverFile)
+                            if (f.exists()) gate.withPermit {
+                                runCatching {
+                                    drive.createAppDataBinary(COVER_PREFIX + id + ".img", withContext(Dispatchers.IO) { f.readBytes() }, "image/jpeg")
+                                }.onFailure { DiagLog.e(TAG, "cover upload failed for $id", it) }
+                            }
+                        }
+                        // Cover only on Drive (book came from another device): download it.
+                        book != null && book.coverFile == null && remoteCover != null -> gate.withPermit {
+                            runCatching {
+                                val bytes = drive.downloadBytes(remoteCover.id)
+                                val name = "$id.img"
+                                withContext(Dispatchers.IO) { File(repo.coversDir, name).writeBytes(bytes) }
+                                repo.attachCover(id, name)
+                            }.onFailure { DiagLog.e(TAG, "cover download failed for $id", it) }
+                        }
+                    }
                 }
-                // Cover only on Drive (book came from another device): download it.
-                book != null && book.coverFile == null && remoteCover != null -> runCatching {
-                    val bytes = drive.downloadBytes(remoteCover.id)
-                    val name = "$id.img"
-                    withContext(Dispatchers.IO) { File(repo.coversDir, name).writeBytes(bytes) }
-                    repo.attachCover(id, name)
-                }.onFailure { DiagLog.e(TAG, "cover download failed for $id", it) }
-            }
+            }.awaitAll()
         }
     }
 

@@ -74,7 +74,11 @@ private fun paletteIndex(key: String, n: Int): Int {
 }
 
 private object CoverCache {
-    val bitmaps = LruCache<String, ImageBitmap>(48)
+    // 32 MB byte-weighted cache (rather than unbounded bitmap count) so high-res covers don't bloat RAM.
+    val bitmaps = object : LruCache<String, ImageBitmap>(32 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            ((value.width.toLong() * value.height * 4) / 1024).toInt().coerceAtLeast(1)
+    }
 }
 
 /** The book's embedded art, or a generated typographic cover: series + number up top, title below. */
@@ -88,14 +92,15 @@ fun BookCover(book: Book, coversDir: File, modifier: Modifier = Modifier, corner
                 val file = File(coversDir, key)
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.path, bounds)
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
                 var sample = 1
-                while (bounds.outWidth / (sample * 2) >= 600) sample *= 2
+                while (maxDim / (sample * 2) >= 512) sample *= 2
                 BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
                     ?.asImageBitmap()?.also { CoverCache.bitmaps.put(key, it) }
             }.getOrNull()
         }
     }
-    val shape = RoundedCornerShape(corner)
+    val shape = remember(corner) { RoundedCornerShape(corner) }
     val art = bitmap
     if (art != null) {
         Image(art, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier.clip(shape))
@@ -106,15 +111,12 @@ fun BookCover(book: Book, coversDir: File, modifier: Modifier = Modifier, corner
 
 @Composable
 fun GeneratedCover(title: String, series: String?, index: String?, author: String?, modifier: Modifier = Modifier, corner: Dp = 12.dp) {
-    val bg = coverPalette[paletteIndex(title.lowercase() + "|" + (index ?: ""), coverPalette.size)]
-    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val soft = lerp(bg, Color.White, 0.78f)
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(corner)).background(bg)) {
-        val w = maxWidth.value
-        val pad = (w * 0.08f).dp
-        val availDp = maxWidth - pad * 2
-        val label = buildString {
+    val bg = remember(title, index) {
+        coverPalette[paletteIndex(title.lowercase() + "|" + (index ?: ""), coverPalette.size)]
+    }
+    val soft = remember(bg) { lerp(bg, Color.White, 0.78f) }
+    val label = remember(series, index, author) {
+        buildString {
             when {
                 series != null -> {
                     append(series.uppercase())
@@ -124,6 +126,15 @@ fun GeneratedCover(title: String, series: String?, index: String?, author: Strin
                 author != null -> append(author.uppercase())
             }
         }
+    }
+    val text = remember(title) { title.uppercase() }
+    val shape = remember(corner) { RoundedCornerShape(corner) }
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    BoxWithConstraints(modifier.clip(shape).background(bg)) {
+        val w = maxWidth.value
+        val pad = (w * 0.08f).dp
+        val availDp = maxWidth - pad * 2
         Column(Modifier.fillMaxSize().padding(pad), verticalArrangement = Arrangement.SpaceBetween) {
             if (w >= 72 && label.isNotEmpty()) {
                 Text(
@@ -133,7 +144,6 @@ fun GeneratedCover(title: String, series: String?, index: String?, author: Strin
                     color = soft, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             } else Spacer(Modifier.height(1.dp))
-            val text = title.uppercase()
             val maxLines = if (w < 72) 3 else 4
             // Largest size (up to the design's 17% of width) where no word has to break
             // mid-word and the title fits in maxLines.

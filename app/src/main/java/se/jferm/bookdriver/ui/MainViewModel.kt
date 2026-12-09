@@ -2,6 +2,7 @@ package se.jferm.bookdriver.ui
 
 import android.app.Application
 import android.content.ComponentName
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,10 +12,15 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -32,6 +38,7 @@ enum class Screen { Welcome, Library, Player, Chapters, AddBook }
 enum class Sheet { None, SpeedSleep, Settings }
 
 /** What the UI needs from the player, sampled from the MediaController. */
+@Immutable
 data class PlaybackUi(
     val bookId: String? = null,
     val trackIndex: Int = 0,
@@ -42,6 +49,7 @@ data class PlaybackUi(
     val error: String? = null,
 )
 
+@Immutable
 data class ImportUi(
     val running: Boolean = false,
     val bookIds: List<String> = emptyList(),
@@ -78,9 +86,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         connectController()
         if (auth.account.value != null) viewModelScope.launch { syncWithDrive() }
         viewModelScope.launch {
-            while (isActive) {
-                sample()
-                delay(if (_playback.value.isPlaying) 250 else 600)
+            PlaybackService.retrying.collect { sample() }
+        }
+        // Poll playback position only while actively playing; Player.Listener handles all other changes.
+        viewModelScope.launch {
+            _playback.map { it.isPlaying }.distinctUntilChanged().collectLatest { playing ->
+                if (!playing) return@collectLatest
+                while (isActive) {
+                    delay(250)
+                    sample()
+                }
             }
         }
     }
@@ -197,8 +212,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _toast.value = "Syncing with Drive…"
         viewModelScope.launch {
             val before = library.progress.value
-            deps.progressSync.syncNow()
-            val summary = deps.librarySync.syncNow()
+            val summary = coroutineScope {
+                val p = async { deps.progressSync.syncNow() }
+                val l = async { deps.librarySync.syncNow() }
+                p.await()
+                l.await()
+            }
             followRemoteProgress(before)
             val fromFolder = deps.folderWatch.scan()
             lastForegroundSync = System.currentTimeMillis()
@@ -215,10 +234,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun syncWithDrive() {
         val before = library.progress.value
-        deps.progressSync.syncNow()
-        deps.librarySync.syncNow() // picks up books the web player added
+        coroutineScope {
+            val p = async { deps.progressSync.syncNow() }
+            val l = async { deps.librarySync.syncNow() } // picks up books the web player added
+            p.await()
+            l.await()
+        }
         followRemoteProgress(before)
-        deps.folderWatch.scan()    // then anything new in the audiobooks folder
+        deps.folderWatch.scan() // then anything new in the audiobooks folder
     }
 
     /**
@@ -286,13 +309,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val parsed = BookMedia.parse(mid)
+        val retrying = PlaybackService.retrying.value
         _playback.value = PlaybackUi(
             bookId = parsed?.first,
             trackIndex = parsed?.second ?: 0,
             positionMs = c.currentPosition.coerceAtLeast(0),
             isPlaying = c.isPlaying,
-            buffering = c.playbackState == Player.STATE_BUFFERING,
-            error = c.playerError?.let { e -> listOfNotNull(e.errorCodeName, e.cause?.message ?: e.message).joinToString(": ") },
+            buffering = c.playbackState == Player.STATE_BUFFERING || retrying,
+            error = if (retrying) null else c.playerError?.let { e -> listOfNotNull(e.errorCodeName, e.cause?.message ?: e.message).joinToString(": ") },
         )
     }
 

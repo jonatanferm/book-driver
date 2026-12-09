@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,6 +16,7 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import se.jferm.bookdriver.DiagLog
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The library lives in two small JSON files in app storage: the books (with their
@@ -35,6 +37,9 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     private val progressFile = File(dir, "progress.json")
     private val removedFile = File(dir, "removed.json")
     private val writeLock = Mutex()
+    private val booksDirty = AtomicBoolean(false)
+    private val progressDirty = AtomicBoolean(false)
+    private val removedDirty = AtomicBoolean(false)
 
     private val booksSerializer = ListSerializer(Book.serializer())
     private val progressSerializer = MapSerializer(String.serializer(), Progress.serializer())
@@ -42,6 +47,13 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
 
     private val _books = MutableStateFlow(readBooks())
     val books: StateFlow<List<Book>> = _books
+
+    @Volatile private var booksById: Map<String, Book> = emptyMap()
+    @Volatile private var fileIds: Set<String> = emptySet()
+
+    init {
+        rebuildIndexes(_books.value)
+    }
 
     private val _progress = MutableStateFlow(readProgress())
     val progress: StateFlow<Map<String, Progress>> = _progress
@@ -56,16 +68,32 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     /** Called after a local library change (import finished, edit, removal). */
     var onLibraryChanged: (() -> Unit)? = null
 
-    fun book(id: String): Book? = _books.value.firstOrNull { it.id == id }
+    fun book(id: String): Book? = booksById[id]
 
-    fun containsFile(fileId: String): Boolean = _books.value.any { b -> b.tracks.any { it.fileId == fileId } }
+    fun containsFile(fileId: String): Boolean = fileId in fileIds
+
+    private fun rebuildIndexes(list: List<Book>) {
+        val byId = HashMap<String, Book>(list.size)
+        val files = HashSet<String>(list.size * 2)
+        for (b in list) {
+            byId[b.id] = b
+            for (t in b.tracks) files.add(t.fileId)
+        }
+        booksById = byId
+        fileIds = files
+    }
+
+    private fun updateBooks(transform: (List<Book>) -> List<Book>) {
+        val updated = _books.updateAndGet(transform)
+        rebuildIndexes(updated)
+    }
 
     fun upsert(book: Book) {
-        val book = book.copy(updatedAt = System.currentTimeMillis())
-        _removed.update { it - book.id }
-        _books.update { list ->
-            val i = list.indexOfFirst { it.id == book.id }
-            if (i >= 0) list.toMutableList().also { it[i] = book } else list + book
+        val stamped = book.copy(updatedAt = System.currentTimeMillis())
+        _removed.update { it - stamped.id }
+        updateBooks { list ->
+            val i = list.indexOfFirst { it.id == stamped.id }
+            if (i >= 0) list.toMutableList().also { it[i] = stamped } else list + stamped
         }
         persistBooks()
     }
@@ -73,7 +101,7 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     fun update(id: String, change: (Book) -> Book) {
         var changed = false
         val now = System.currentTimeMillis()
-        _books.update { list ->
+        updateBooks { list ->
             list.map { if (it.id == id) change(it).copy(updatedAt = now).also { changed = true } else it }
         }
         if (changed) { persistBooks(); onLibraryChanged?.invoke() }
@@ -89,10 +117,11 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     }
 
     fun remove(id: String) {
-        book(id)?.coverFile?.let { File(coversDir, it).delete() }
-        _books.update { list -> list.filterNot { it.id == id } }
+        val cover = book(id)?.coverFile
+        updateBooks { list -> list.filterNot { it.id == id } }
         _progress.update { it - id }
         _removed.update { it + (id to System.currentTimeMillis()) }
+        if (cover != null) deleteCoverAsync(cover)
         persistBooks()
         persistProgress()
         persistRemoved()
@@ -104,7 +133,7 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     /** Add or replace a book exactly as another device saved it. */
     fun applyRemoteBook(book: Book) {
         _removed.update { it - book.id }
-        _books.update { list ->
+        updateBooks { list ->
             val i = list.indexOfFirst { it.id == book.id }
             if (i >= 0) list.toMutableList().also { it[i] = book } else list + book
         }
@@ -114,18 +143,47 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
 
     /** A book removed on another device. */
     fun applyRemoteRemoval(id: String, at: Long) {
-        book(id)?.coverFile?.let { File(coversDir, it).delete() }
-        _books.update { list -> list.filterNot { it.id == id } }
+        val cover = book(id)?.coverFile
+        updateBooks { list -> list.filterNot { it.id == id } }
         _progress.update { it - id }
         _removed.update { it + (id to at) }
+        if (cover != null) deleteCoverAsync(cover)
         persistBooks()
         persistProgress()
         persistRemoved()
     }
 
+    /** Apply a batch of remote books and removals with a single state update and single disk flush. */
+    fun applyRemoteBatch(upserts: List<Book>, removals: List<Pair<String, Long>>) {
+        if (upserts.isEmpty() && removals.isEmpty()) return
+        val coversToDelete = removals.mapNotNull { (id, _) -> book(id)?.coverFile }
+        val upsertMap = upserts.associateBy { it.id }
+        val removeMap = removals.toMap()
+        updateBooks { list ->
+            val out = ArrayList<Book>(list.size + upserts.size)
+            val seen = HashSet<String>(list.size)
+            for (b in list) {
+                if (b.id in removeMap) continue
+                val replacement = upsertMap[b.id]
+                if (replacement != null) { out.add(replacement); seen.add(b.id) }
+                else out.add(b)
+            }
+            for (b in upserts) if (b.id !in seen && b.id !in removeMap) out.add(b)
+            out
+        }
+        if (removeMap.isNotEmpty()) _progress.update { it - removeMap.keys }
+        _removed.update { (it - upsertMap.keys) + removeMap }
+        if (coversToDelete.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) { coversToDelete.forEach { File(coversDir, it).delete() } }
+        }
+        persistBooks()
+        if (removeMap.isNotEmpty()) persistProgress()
+        persistRemoved()
+    }
+
     /** A cover downloaded from Drive: attach it without counting as a local edit. */
     fun attachCover(id: String, fileName: String) {
-        _books.update { list -> list.map { if (it.id == id) it.copy(coverFile = fileName) else it } }
+        updateBooks { list -> list.map { if (it.id == id) it.copy(coverFile = fileName) else it } }
         persistBooks()
     }
 
@@ -175,13 +233,17 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     }
 
     fun clearAll() {
-        _books.value = emptyList()
+        updateBooks { emptyList() }
         _progress.value = emptyMap()
         _removed.value = emptyMap()
+        scope.launch(Dispatchers.IO) { coversDir.listFiles()?.forEach { it.delete() } }
         persistRemoved()
-        coversDir.listFiles()?.forEach { it.delete() }
         persistBooks()
         persistProgress()
+    }
+
+    private fun deleteCoverAsync(coverFile: String) {
+        scope.launch(Dispatchers.IO) { File(coversDir, coverFile).delete() }
     }
 
     // ---- persistence -----------------------------------------------------------------
@@ -203,18 +265,39 @@ class LibraryRepository(context: Context, private val scope: CoroutineScope) {
     }.getOrElse { emptyMap() }
 
     private fun persistRemoved() {
-        val snapshot = _removed.value
-        scope.launch(Dispatchers.IO) { writeLock.withLock { atomicWrite(removedFile, json.encodeToString(removedSerializer, snapshot)) } }
+        if (removedDirty.compareAndSet(false, true)) {
+            scope.launch(Dispatchers.IO) {
+                writeLock.withLock {
+                    while (removedDirty.compareAndSet(true, false)) {
+                        atomicWrite(removedFile, json.encodeToString(removedSerializer, _removed.value))
+                    }
+                }
+            }
+        }
     }
 
     private fun persistBooks() {
-        val snapshot = _books.value
-        scope.launch(Dispatchers.IO) { writeLock.withLock { atomicWrite(booksFile, json.encodeToString(booksSerializer, snapshot)) } }
+        if (booksDirty.compareAndSet(false, true)) {
+            scope.launch(Dispatchers.IO) {
+                writeLock.withLock {
+                    while (booksDirty.compareAndSet(true, false)) {
+                        atomicWrite(booksFile, json.encodeToString(booksSerializer, _books.value))
+                    }
+                }
+            }
+        }
     }
 
     private fun persistProgress() {
-        val snapshot = _progress.value
-        scope.launch(Dispatchers.IO) { writeLock.withLock { atomicWrite(progressFile, json.encodeToString(progressSerializer, snapshot)) } }
+        if (progressDirty.compareAndSet(false, true)) {
+            scope.launch(Dispatchers.IO) {
+                writeLock.withLock {
+                    while (progressDirty.compareAndSet(true, false)) {
+                        atomicWrite(progressFile, json.encodeToString(progressSerializer, _progress.value))
+                    }
+                }
+            }
+        }
     }
 
     private fun atomicWrite(target: File, text: String) {

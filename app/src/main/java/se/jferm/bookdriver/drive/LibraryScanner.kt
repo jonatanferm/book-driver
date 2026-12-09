@@ -2,9 +2,14 @@ package se.jferm.bookdriver.drive
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import se.jferm.bookdriver.DiagLog
 import se.jferm.bookdriver.data.Book
 import se.jferm.bookdriver.data.Chapter
@@ -16,6 +21,7 @@ import se.jferm.bookdriver.media.Mp3Probe
 import se.jferm.bookdriver.media.Mp4Parser
 import se.jferm.bookdriver.media.RangeSource
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Turns files picked in the Drive picker into books.
@@ -36,6 +42,7 @@ class BookImporter(
     data class Result(val added: List<String>, val alreadyInLibrary: Int, val notAudio: Int, val folders: Int)
 
     private val probeLock = Mutex()
+    private val knownParents = ConcurrentHashMap<String, String>()
 
     /**
      * The audiobooks folder (chosen in the web player). A book's folder name doubles as its
@@ -54,6 +61,7 @@ class BookImporter(
         var added = 0
         for (group in group(fresh)) {
             if (group.first().id in removed || repo.book(group.first().id) != null) continue
+            group.first().parents.firstOrNull()?.let { knownParents[group.first().id] = it }
             val book = placeholderBook(group)
             repo.upsert(book)
             added++
@@ -64,26 +72,41 @@ class BookImporter(
     }
 
     suspend fun import(pickedIds: List<String>): Result {
+        val gate = Semaphore(4)
+        val fetched = coroutineScope {
+            pickedIds.distinct().map { id ->
+                async {
+                    gate.withPermit {
+                        runCatching { drive.get(id) }.getOrElse { DiagLog.e(TAG, "get($id) failed", it); null }
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
         val audio = mutableListOf<DriveFile>()
         var notAudio = 0
         var folders = 0
-        for (id in pickedIds.distinct()) {
-            val f = runCatching { drive.get(id) }.getOrElse { DiagLog.e(TAG, "get($id) failed", it); null } ?: continue
+        val folderIds = mutableListOf<String>()
+        for (f in fetched) {
             when {
-                f.isFolder -> {
-                    folders++
-                    val kids = runCatching { drive.listChildren(f.id) }.getOrDefault(emptyList())
-                    audio += kids.filter { it.isAudio }
-                }
+                f.isFolder -> { folders++; folderIds += f.id }
                 f.isAudio -> audio += f
                 else -> notAudio++
             }
+        }
+        if (folderIds.isNotEmpty()) {
+            val kids = coroutineScope {
+                folderIds.map { fid ->
+                    async { gate.withPermit { runCatching { drive.listChildren(fid) }.getOrDefault(emptyList()) } }
+                }.awaitAll().flatten()
+            }
+            audio += kids.filter { it.isAudio }
         }
         val unique = audio.distinctBy { it.id }
         val fresh = unique.filterNot { repo.containsFile(it.id) }
 
         val added = mutableListOf<String>()
         for (group in group(fresh)) {
+            group.first().parents.firstOrNull()?.let { knownParents[group.first().id] = it }
             val book = placeholderBook(group)
             repo.upsert(book)
             added += book.id
@@ -123,43 +146,64 @@ class BookImporter(
         )
     }
 
+    private class TrackProbe(
+        val track: Track,
+        val chapters: List<Chapter>,
+        val title: String? = null,
+        val album: String? = null,
+        val artist: String? = null,
+        val grouping: String? = null,
+        val cover: ByteArray? = null,
+    )
+
     private suspend fun probe(bookId: String) {
         val book = repo.book(bookId) ?: return
         try {
-            val tracks = book.tracks.toMutableList()
-            val chapters = mutableListOf<Chapter>()
-            var title: String? = null
-            var album: String? = null
-            var artist: String? = null
-            var grouping: String? = null
-            var cover: ByteArray? = null
-
-            tracks.forEachIndexed { i, t ->
-                val src = RangeSource(drive, t.fileId, t.size)
-                // Sniff the container rather than trusting names/MIME types (same block is reused by the parser).
-                val head = src.read(0, 12)
-                val mp4 = head.size >= 8 && String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
-                if (mp4 || (head.size < 8 && isMp4(t))) {
-                    val info = Mp4Parser(src).parse()
-                    tracks[i] = t.copy(durationMs = info.durationMs)
-                    info.chapters.forEach { (start, name) -> chapters += Chapter(name, i, start) }
-                    if (i == 0) {
-                        title = info.title; album = info.album
-                        artist = info.artist ?: info.albumArtist
-                        grouping = info.grouping
-                        cover = info.cover
+            val gate = Semaphore(4)
+            val results = coroutineScope {
+                book.tracks.mapIndexed { i, t ->
+                    async {
+                        gate.withPermit {
+                            val src = RangeSource(drive, t.fileId, t.size)
+                            // Sniff the container rather than trusting names/MIME types (same block is reused by the parser).
+                            val head = src.read(0, 12)
+                            val mp4 = head.size >= 8 && String(head, 4, 4, Charsets.ISO_8859_1) == "ftyp"
+                            val probed = if (mp4 || (head.size < 8 && isMp4(t))) {
+                                val info = Mp4Parser(src).parse()
+                                TrackProbe(
+                                    track = t.copy(durationMs = info.durationMs),
+                                    chapters = info.chapters.map { (start, name) -> Chapter(name, i, start) },
+                                    title = if (i == 0) info.title else null,
+                                    album = if (i == 0) info.album else null,
+                                    artist = if (i == 0) (info.artist ?: info.albumArtist) else null,
+                                    grouping = if (i == 0) info.grouping else null,
+                                    cover = if (i == 0) info.cover else null,
+                                )
+                            } else {
+                                val info = Mp3Probe(src).probe(wantCover = i == 0)
+                                TrackProbe(
+                                    track = t.copy(durationMs = info.durationMs),
+                                    chapters = emptyList(),
+                                    title = if (i == 0) info.title else null,
+                                    album = if (i == 0) info.album else null,
+                                    artist = if (i == 0) (info.artist ?: info.albumArtist) else null,
+                                    cover = if (i == 0) info.cover else null,
+                                )
+                            }
+                            DiagLog.i(TAG, "probed ${t.name}: ${Library.formatClock(probed.track.durationMs)}, ${src.requests} request(s)")
+                            probed
+                        }
                     }
-                } else {
-                    val info = Mp3Probe(src).probe(wantCover = i == 0)
-                    tracks[i] = t.copy(durationMs = info.durationMs)
-                    if (i == 0) {
-                        title = info.title; album = info.album
-                        artist = info.artist ?: info.albumArtist
-                        cover = info.cover
-                    }
-                }
-                DiagLog.i(TAG, "probed ${t.name}: ${Library.formatClock(tracks[i].durationMs)}, ${src.requests} request(s)")
+                }.awaitAll()
             }
+            val tracks = results.map { it.track }
+            val chapters = results.flatMap { it.chapters }
+            val first = results.firstOrNull()
+            val title = first?.title
+            val album = first?.album
+            val artist = first?.artist
+            val grouping = first?.grouping
+            val cover = first?.cover
 
             // Single-file books: the title tag names the book, and the folder is often the series.
             // Multi-file books: the album tag, else the folder they sit in, names the book.
@@ -198,8 +242,10 @@ class BookImporter(
     }
 
     private suspend fun parentFolderName(book: Book): String? {
-        val file = runCatching { drive.get(book.tracks.first().fileId) }.getOrNull() ?: return null
-        val parent = file.parents.firstOrNull() ?: return null
+        val firstId = book.tracks.first().fileId
+        val parent = knownParents.remove(firstId)
+            ?: runCatching { drive.get(firstId) }.getOrNull()?.parents?.firstOrNull()
+            ?: return null
         if (parent == watchedFolderId) return null
         return runCatching { drive.get(parent).name }.getOrNull()?.takeIf { it != "My Drive" }
     }

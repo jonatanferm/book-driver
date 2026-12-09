@@ -28,9 +28,13 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -70,6 +74,8 @@ class PlaybackService : MediaLibraryService() {
     private var deviceCallback: AudioDeviceCallback? = null
     private var retries = 0
     private var lastRetryWindow = 0L
+    private var retryJob: Job? = null
+    private var saveTickerJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -117,18 +123,6 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         app.sleepTimer.attach(player, scope)
-
-        // While playing: save the position on the phone every 10 s and to Drive every 30 s,
-        // so a crash or a dead battery loses at most that much on any device.
-        scope.launch {
-            while (isActive) {
-                delay(10_000)
-                if (player.isPlaying) {
-                    saveProgress()
-                    if (++ticks % 3 == 0) app.progressSync.schedulePush(0)
-                }
-            }
-        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
@@ -165,6 +159,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        cancelRetry()
         deviceCallback?.let { getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(it) }
         saveProgress()
         app.progressSync.schedulePush(0)
@@ -225,7 +220,19 @@ class PlaybackService : MediaLibraryService() {
 
     private inner class ProgressListener : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!isPlaying) {
+            if (isPlaying) {
+                if (saveTickerJob?.isActive != true) {
+                    saveTickerJob = scope.launch {
+                        while (isActive) {
+                            delay(10_000)
+                            saveProgress()
+                            if (++ticks % 3 == 0) app.progressSync.schedulePush(0)
+                        }
+                    }
+                }
+            } else {
+                saveTickerJob?.cancel()
+                saveTickerJob = null
                 saveProgress()
                 app.progressSync.schedulePush(5_000)
             }
@@ -247,11 +254,13 @@ class PlaybackService : MediaLibraryService() {
             }
             when (state) {
                 Player.STATE_READY -> {
+                    cancelRetry()
                     val (bookId, track) = BookMedia.parse(player.currentMediaItem?.mediaId) ?: return
                     val d = player.duration
                     if (d != C.TIME_UNSET) app.library.updateTrackDuration(bookId, track, d)
                 }
                 Player.STATE_ENDED -> {
+                    cancelRetry()
                     val (bookId, _) = BookMedia.parse(player.currentMediaItem?.mediaId) ?: return
                     DiagLog.i(TAG, "finished $bookId")
                     app.library.saveProgress(bookId, 0, 0, finished = true)
@@ -263,6 +272,7 @@ class PlaybackService : MediaLibraryService() {
         // What stopped the sound, for the diagnostics log: our own pause, another app taking
         // audio focus, Bluetooth disconnecting, or the network not keeping up.
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) cancelRetry()
             val why = when (reason) {
                 Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "user/controller"
                 Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "audio focus lost"
@@ -296,13 +306,27 @@ class PlaybackService : MediaLibraryService() {
             val network = error.errorCode in 2000..2999
             if (network && retries < 4 && player.playWhenReady) {
                 retries++
-                scope.launch {
+                retryJob?.cancel()
+                _retrying.value = true
+                retryJob = scope.launch {
                     delay(1_500L * retries)
+                    if (!player.playWhenReady) {
+                        _retrying.value = false
+                        return@launch
+                    }
                     DiagLog.i(TAG, "retrying after ${error.errorCodeName} (#$retries)")
                     player.prepare()
                 }
+            } else {
+                cancelRetry()
             }
         }
+    }
+
+    private fun cancelRetry() {
+        retryJob?.cancel()
+        retryJob = null
+        _retrying.value = false
     }
 
     /** The output side of playback, which the player state never shows. */
@@ -441,5 +465,8 @@ class PlaybackService : MediaLibraryService() {
 
     companion object {
         private const val TAG = "playback"
+        private val _retrying = MutableStateFlow(false)
+        /** True while [PlaybackService] is waiting to auto-retry a transient I/O error. */
+        val retrying: StateFlow<Boolean> = _retrying.asStateFlow()
     }
 }

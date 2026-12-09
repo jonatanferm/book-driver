@@ -76,17 +76,46 @@ const BD = (() => {
     clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, ms);
   }
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  async function mapPool(items, concurrency, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+    });
+    await Promise.all(workers);
+    return out;
+  }
 
-  // ---- book maths (mirrors the app's Book model) -------------------------------------
-  const trackOffset = (b, i) => b.tracks.slice(0, Math.max(0, i)).reduce((s, t) => s + (t.durationMs || 0), 0);
-  const bookDuration = (b) => b.tracks.reduce((s, t) => s + (t.durationMs || 0), 0);
-  const chaptersOf = (b) => (b.chapters && b.chapters.length) ? b.chapters
-    : b.tracks.map((t, i) => ({ title: prettyTrackName(t.name, i), trackIndex: i, startMs: 0 }));
-  const chapterStart = (b, i) => { const c = chaptersOf(b)[i]; return c ? trackOffset(b, c.trackIndex) + c.startMs : 0; };
-  const chapterEnd = (b, i) => (i + 1 < chaptersOf(b).length ? chapterStart(b, i + 1) : bookDuration(b));
+  // ---- book maths (mirrors the app's Book model, cached per book object) -------------
+  const metricsCache = new WeakMap();
+  function metricsOf(b) {
+    let m = metricsCache.get(b);
+    if (m) return m;
+    const offsets = new Array(b.tracks.length + 1);
+    let sum = 0;
+    for (let i = 0; i < b.tracks.length; i++) { offsets[i] = sum; sum += b.tracks[i].durationMs || 0; }
+    offsets[b.tracks.length] = sum;
+    const chs = (b.chapters && b.chapters.length) ? b.chapters
+      : b.tracks.map((t, i) => ({ title: prettyTrackName(t.name, i), trackIndex: i, startMs: 0 }));
+    const starts = chs.map((c) => offsets[Math.min(Math.max(0, c.trackIndex), b.tracks.length)] + c.startMs);
+    m = { offsets, durationMs: sum, chs, starts };
+    metricsCache.set(b, m);
+    return m;
+  }
+  const trackOffset = (b, i) => metricsOf(b).offsets[Math.min(Math.max(0, i), b.tracks.length)];
+  const bookDuration = (b) => metricsOf(b).durationMs;
+  const chaptersOf = (b) => metricsOf(b).chs;
+  const chapterStart = (b, i) => metricsOf(b).starts[i] ?? 0;
+  const chapterEnd = (b, i) => { const m = metricsOf(b); return i + 1 < m.starts.length ? m.starts[i + 1] : m.durationMs; };
   function chapterAt(b, g) {
-    const chs = chaptersOf(b); let found = 0;
-    for (let i = 0; i < chs.length; i++) { if (chapterStart(b, i) <= g + 250) found = i; else break; }
+    const starts = metricsOf(b).starts;
+    if (!starts.length) return 0;
+    const target = g + 250;
+    let lo = 0, hi = starts.length - 1, found = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (starts[mid] <= target) { found = mid; lo = mid + 1; } else hi = mid - 1;
+    }
     return found;
   }
   function locate(b, g) {
@@ -129,14 +158,18 @@ const BD = (() => {
     return g;
   }
   function fitTitle(box, t) {
-    // Largest size where no word breaks mid-word and the title fits (like the app).
+    // Largest size where no word breaks mid-word and the title fits (binary search to minimize reflows).
     const w = box.clientWidth; if (!w) return;
-    let f = w * 0.17;
-    for (let i = 0; i < 14; i++) {
-      t.style.fontSize = f + 'px';
-      if (t.scrollWidth <= t.clientWidth + 1 && t.scrollHeight <= box.clientHeight * 0.75) break;
-      f *= 0.92;
+    const maxH = box.clientHeight * 0.75;
+    let lo = w * 0.055, hi = w * 0.17;
+    t.style.fontSize = hi + 'px';
+    if (t.scrollWidth <= t.clientWidth + 1 && t.scrollHeight <= maxH) return;
+    for (let i = 0; i < 6; i++) {
+      const mid = (lo + hi) * 0.5;
+      t.style.fontSize = mid + 'px';
+      if (t.scrollWidth <= t.clientWidth + 1 && t.scrollHeight <= maxH) lo = mid; else hi = mid;
     }
+    t.style.fontSize = lo + 'px';
   }
   function coverEl(b) {
     const c = el('div', 'cover');
@@ -223,6 +256,7 @@ const BD = (() => {
       delete $('miniSub').dataset.warn;
       if (cur) document.title = cur.book.title + ' · Book Driver';
     }
+    if (cur) tick(true);
   }
 
   class AuthError extends Error {}
@@ -436,10 +470,13 @@ const BD = (() => {
     const audio = [], names = { [rootId]: rootName };
     let queue = [rootId], folders = 0;
     for (let depth = 0; depth < 8 && queue.length; depth++) {
+      const batch = queue.slice(0, Math.max(0, 400 - folders));
+      if (!batch.length) break;
+      folders += batch.length;
+      const lists = await mapPool(batch, 4, (id) => listChildren(id, false));
       const next = [];
-      for (const id of queue) {
-        if (++folders > 400) break;
-        for (const f of await listChildren(id, false)) {
+      for (const kids of lists) {
+        for (const f of kids) {
           if (f.mimeType === FOLDER_MIME) { names[f.id] = f.name; next.push(f.id); }
           else if (BDImport.isAudio(f)) audio.push(f);
         }
@@ -638,11 +675,11 @@ const BD = (() => {
     let added = 0, already = 0, notAudio = 0;
     try {
       setScanStatus('Reading the files you picked…');
+      const metas = await mapPool(ids, 4, (id) =>
+        api(`/files/${encodeURIComponent(id)}?fields=id,name,mimeType,size,parents&supportsAllDrives=true`, { fresh: true }).then((r) => r.json())
+      );
       const picked = [];
-      for (const id of ids) {
-        const f = await (await api(`/files/${encodeURIComponent(id)}?fields=id,name,mimeType,size,parents&supportsAllDrives=true`, { fresh: true })).json();
-        if (!BDImport.isAudio(f)) notAudio++; else picked.push(f);
-      }
+      for (const f of metas) if (!BDImport.isAudio(f)) notAudio++; else picked.push(f);
       await loadAll(); // freshest library, so a book the app just added isn't added twice
       const known = new Set();
       for (const e of Object.values(libraryEntries)) if (e && e.book) e.book.tracks.forEach((t) => known.add(t.fileId));
@@ -685,6 +722,7 @@ const BD = (() => {
     $('mini').hidden = !(cur && v === 'library');
     $('account').hidden = v === 'welcome';
     if (v === 'chapters') renderChapters();
+    if (cur && (v === 'player' || v === 'library')) tick(true);
     window.scrollTo(0, 0);
     // Covers rendered while their view was hidden had no size to fit the title to.
     requestAnimationFrame(() => $(v).querySelectorAll('.gen').forEach((g) => fitTitle(g, g.querySelector('.ttl'))));
@@ -710,11 +748,12 @@ const BD = (() => {
       card.onclick = () => act(() => openBook(cont, true));
       box.append(card);
     }
-    const grid = $('grid'); grid.replaceChildren();
+    const grid = $('grid');
     const shown = sorted.filter((b) => {
       const p = progress[b.id], started = p && (p.positionMs > 0 || p.trackIndex > 0);
       return filter === 'all' || (filter === 'finished' && p?.finished) || (filter === 'progress' && started && !p.finished) || (filter === 'new' && !started && !p?.finished);
     });
+    const frag = document.createDocumentFragment();
     for (const b of shown) {
       const tile = el('button', 'tile-book'); const p = progress[b.id];
       tile.append(coverEl(b), el('span', 't', b.title));
@@ -722,8 +761,9 @@ const BD = (() => {
       else if (!p || (p.positionMs === 0 && p.trackIndex === 0)) tile.append(el('span', 'new', 'NEW'));
       else { const line = el('div', 'bar-line'); const f = el('i'); f.style.width = (progressOf(b) * 100) + '%'; line.append(f); tile.append(line); }
       tile.onclick = () => act(() => openBook(b, true));
-      grid.append(tile);
+      frag.append(tile);
     }
+    grid.replaceChildren(frag);
     $('empty').hidden = shown.length > 0;
     if (!shown.length) $('empty').textContent = books.length ? 'Nothing here yet.' : (FOLDER_SYNC ? 'No books yet. Choose your audiobooks folder above, or add books in the app.' : 'No books yet. Tap “Add books” to pick audiobooks from your Drive.');
   }
@@ -750,16 +790,20 @@ const BD = (() => {
     if (!cur) return;
     const b = cur.book, chs = chaptersOf(b), g = globalNow(), at = chapterAt(b, g);
     $('chSub').textContent = `${b.title} · ${chs.length} chapters · ${duration(bookDuration(b))}`;
-    const list = $('chList'); list.replaceChildren();
+    const list = $('chList');
+    const frag = document.createDocumentFragment();
+    let curLi = null;
     chs.forEach((c, i) => {
       const li = el('li', i < at ? 'past' : i === at ? 'cur' : '');
       const len = chapterEnd(b, i) - chapterStart(b, i);
       li.append(el('span', 'n', String(i + 1)), el('span', 'ttl', c.title),
         el('span', 'd', i === at ? '-' + clock(chapterEnd(b, i) - g) : clock(len)));
       li.onclick = () => act(() => { seekGlobal(chapterStart(b, i), true); if (audio.paused) play(); show('player'); });
-      list.append(li);
-      if (i === at) requestAnimationFrame(() => li.scrollIntoView({ block: 'center' }));
+      frag.append(li);
+      if (i === at) curLi = li;
     });
+    list.replaceChildren(frag);
+    if (curLi) requestAnimationFrame(() => curLi.scrollIntoView({ block: 'center' }));
   }
 
   function showStatus(msg) {
@@ -799,6 +843,7 @@ const BD = (() => {
       else if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message);
     });
     else audio.load();
+    tick(true);
   }
 
   async function play() {
@@ -847,17 +892,21 @@ const BD = (() => {
   audio.addEventListener('loadedmetadata', () => {
     audio.playbackRate = speed;
     if (pendingSeek != null) { audio.currentTime = pendingSeek; pendingSeek = null; }
+    tick(true);
   });
-  audio.addEventListener('play', () => { updatePlayIcons(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
-  audio.addEventListener('playing', () => { cancelRetry(); updatePlayIcons(); showStatus(''); });
+  audio.addEventListener('play', () => { startTicker(); updatePlayIcons(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
+  audio.addEventListener('playing', () => { cancelRetry(); startTicker(); updatePlayIcons(); showStatus(''); tick(true); });
   audio.addEventListener('waiting', updatePlayIcons);
   audio.addEventListener('pause', () => {
+    stopTicker();
     pausedAt = Date.now();
     updatePlayIcons();
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+    tick(true);
     saveProgress();
   });
   audio.addEventListener('ended', () => {
+    stopTicker();
     if (cur && cur.track + 1 < cur.book.tracks.length) { loadTrack(cur.track + 1, 0, true); return; }
     if (cur) {
       const t = Date.now();
@@ -868,6 +917,7 @@ const BD = (() => {
     }
   });
   audio.addEventListener('error', () => {
+    stopTicker();
     if (!cur) return;
     if (!token) {
       cancelRetry();
@@ -908,20 +958,46 @@ const BD = (() => {
     $('miniPlay').setAttribute('aria-label', playing ? 'Pause' : 'Play');
   }
 
-  // ---- the 4×/s tick: UI, sleep timer, autosave --------------------------------------
+  // ---- the 4×/s tick (runs only while playing): UI, sleep timer, autosave ------------
+  const uiNodes = {
+    seek: $('seek'), tIn: $('tIn'), tLeft: $('tLeft'), tBook: $('tBook'),
+    pChapterSpan: $('pChapter').querySelector('span'), chVal: $('chVal'),
+    miniSub: $('miniSub'), sleepVal: $('sleepVal'),
+  };
+  let tickTimer = null;
+  function startTicker() {
+    if (tickTimer) return;
+    lastTick = Date.now();
+    tickTimer = setInterval(tick, 250);
+  }
+  function stopTicker() {
+    if (!tickTimer) return;
+    clearInterval(tickTimer);
+    tickTimer = null;
+    lastTick = 0;
+  }
+  function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
   function tick(force) {
     const now = Date.now(), dt = lastTick ? now - lastTick : 0; lastTick = now;
     if (!cur) return;
-    const b = cur.book, g = globalNow(), i = chapterAt(b, g);
+    const b = cur.book, g = globalNow(), i = chapterAt(b, g), chs = chaptersOf(b);
     const s = chapterStart(b, i), e = chapterEnd(b, i), len = Math.max(1, e - s);
-    if (!dragging) $('seek').value = String(Math.round(((g - s) / len) * 1000));
-    $('tIn').textContent = clock(g - s);
-    $('tLeft').textContent = '-' + clock(e - g);
-    const total = bookDuration(b);
-    $('tBook').textContent = `Book: ${duration(g)} of ${duration(total)} · ${total ? Math.floor(g * 100 / total) : 0}%`;
-    $('pChapter').querySelector('span').textContent = chaptersOf(b)[i]?.title || '';
-    $('chVal').textContent = `${i + 1}/${chaptersOf(b).length}`;
-    $('miniSub').textContent = $('miniSub').dataset.warn ? 'Not syncing · tap to reconnect' : `${chaptersOf(b)[i]?.title || ''} · ${clock(g)}`;
+    if (force || view === 'player') {
+      if (!dragging) {
+        const v = String(Math.round(((g - s) / len) * 1000));
+        if (uiNodes.seek.value !== v) uiNodes.seek.value = v;
+      }
+      setText(uiNodes.tIn, clock(g - s));
+      setText(uiNodes.tLeft, '-' + clock(e - g));
+      const total = bookDuration(b);
+      setText(uiNodes.tBook, `Book: ${duration(g)} of ${duration(total)} · ${total ? Math.floor(g * 100 / total) : 0}%`);
+      setText(uiNodes.pChapterSpan, chs[i]?.title || '');
+      setText(uiNodes.chVal, `${i + 1}/${chs.length}`);
+    }
+    if (force || view === 'library') {
+      setText(uiNodes.miniSub, uiNodes.miniSub.dataset.warn ? 'Not syncing · tap to reconnect' : `${chs[i]?.title || ''} · ${clock(g)}`);
+    }
     if (view === 'chapters' && force) renderChapters();
 
     // Sleep timer counts only while playing, fades over the last 10 s.
@@ -931,14 +1007,13 @@ const BD = (() => {
       if (sleep.remaining <= 0) { pause(); sleepOff(); toast('Sleep timer: paused'); }
     }
     if (!audio.paused && sleep.mode === 'chapter' && g >= sleep.chapterEnd - 300) { pause(); sleepOff(); toast('Sleep timer: end of chapter'); }
-    renderSleepTile();
+    if (force || sleep.mode !== 'off') renderSleepTile();
 
     if (!audio.paused && now - lastSaved > SAVE_EVERY_MS) saveProgress();
     if ('mediaSession' in navigator && audio.duration && isFinite(audio.duration) && (force || now % 5000 < 300)) {
       try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: audio.playbackRate }); } catch { /* ignore */ }
     }
   }
-  setInterval(tick, 250);
 
   // ---- speed & sleep -----------------------------------------------------------------
   function setSpeed(v) {
@@ -956,8 +1031,8 @@ const BD = (() => {
     renderSheet();
   }
   function renderSleepTile() {
-    const v = $('sleepVal');
-    v.textContent = sleep.mode === 'minutes' ? clock(sleep.remaining) : sleep.mode === 'chapter' ? 'Chapter' : 'Off';
+    const v = uiNodes.sleepVal;
+    setText(v, sleep.mode === 'minutes' ? clock(sleep.remaining) : sleep.mode === 'chapter' ? 'Chapter' : 'Off');
     v.classList.toggle('on', sleep.mode !== 'off');
   }
   function renderSheet() {
@@ -998,8 +1073,14 @@ const BD = (() => {
 
   function signOut() {
     // Forget the session in this browser only. Revoking would also cut off the app.
+    stopTicker();
+    cancelRetry();
     if (cur) saveProgress({ keepalive: true });
     audio.pause(); audio.removeAttribute('src'); audio.load();
+    for (const id of Object.keys(covers)) {
+      covers[id].then((url) => { if (url) URL.revokeObjectURL(url); }).catch(() => {});
+      delete covers[id];
+    }
     token = null; tokenExp = 0; cur = null; books = []; progress = {};
     toWorker({ type: 'signout' });
     store.del('email'); store.del('progress'); email = null;

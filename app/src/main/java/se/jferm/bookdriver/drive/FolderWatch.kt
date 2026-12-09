@@ -1,9 +1,14 @@
 package se.jferm.bookdriver.drive
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import se.jferm.bookdriver.DiagLog
@@ -53,12 +58,18 @@ class FolderWatch(
         val audio = mutableListOf<DriveFile>()
         var queue = listOf(rootId)
         var folders = 0
+        val gate = Semaphore(4)
         for (depth in 0 until 8) {
             if (queue.isEmpty()) break
+            val batch = queue.take((400 - folders).coerceAtLeast(0))
+            if (batch.isEmpty()) break
+            folders += batch.size
+            val results = coroutineScope {
+                batch.map { id -> async { gate.withPermit { drive.listChildren(id) } } }.awaitAll()
+            }
             val next = mutableListOf<String>()
-            for (id in queue) {
-                if (++folders > 400) break
-                for (f in drive.listChildren(id)) {
+            for (kids in results) {
+                for (f in kids) {
                     if (f.isFolder) next += f.id else if (f.isAudio) audio += f
                 }
             }

@@ -1,8 +1,10 @@
 package se.jferm.bookdriver.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 /** One audio file in Drive. A book has one (an .m4b) or many (a folder of .mp3s). */
+@Immutable
 @Serializable
 data class Track(
     val fileId: String,
@@ -13,6 +15,7 @@ data class Track(
 )
 
 /** A chapter starts at [startMs] inside track [trackIndex]. It ends where the next one starts. */
+@Immutable
 @Serializable
 data class Chapter(
     val title: String,
@@ -23,6 +26,7 @@ data class Chapter(
 @Serializable
 enum class ImportStatus { IMPORTING, READY, FAILED }
 
+@Immutable
 @Serializable
 data class Book(
     val id: String,
@@ -39,23 +43,48 @@ data class Book(
     /** Last local change, for merging the library across devices (newest wins). */
     val updatedAt: Long = 0,
 ) {
-    val durationMs: Long get() = tracks.sumOf { it.durationMs }
-    val sizeBytes: Long get() = tracks.sumOf { it.size }
+    private val trackOffsets: LongArray by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        LongArray(tracks.size + 1).also { offsets ->
+            var sum = 0L
+            for (i in tracks.indices) {
+                offsets[i] = sum
+                sum += tracks[i].durationMs
+            }
+            offsets[tracks.size] = sum
+        }
+    }
+
+    val durationMs: Long get() = trackOffsets[tracks.size]
+
+    val sizeBytes: Long by lazy(LazyThreadSafetyMode.PUBLICATION) { tracks.sumOf { it.size } }
 
     /** Chapters, falling back to one per track when the files carry none. */
-    val effectiveChapters: List<Chapter>
-        get() = chapters.ifEmpty {
+    val effectiveChapters: List<Chapter> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        chapters.ifEmpty {
             tracks.mapIndexed { i, t -> Chapter(Library.prettyTrackName(t.name, i), i, 0) }
         }
+    }
 
-    fun trackOffsetMs(trackIndex: Int): Long = tracks.take(trackIndex.coerceAtLeast(0)).sumOf { it.durationMs }
+    private val chapterStartsGlobal: LongArray by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val chs = effectiveChapters
+        LongArray(chs.size) { i ->
+            val c = chs[i]
+            trackOffsetMs(c.trackIndex) + c.startMs
+        }
+    }
+
+    fun trackOffsetMs(trackIndex: Int): Long {
+        if (trackIndex <= 0) return 0L
+        return trackOffsets[trackIndex.coerceAtMost(tracks.size)]
+    }
 
     fun globalMs(trackIndex: Int, positionMs: Long): Long = trackOffsetMs(trackIndex) + positionMs
 
     /** Map a book-wide position back to (track, position in track). */
     fun locate(globalMs: Long): Pair<Int, Long> {
         var remaining = globalMs.coerceAtLeast(0)
-        tracks.forEachIndexed { i, t ->
+        for (i in tracks.indices) {
+            val t = tracks[i]
             if (t.durationMs <= 0 || remaining < t.durationMs || i == tracks.lastIndex) {
                 return i to remaining.coerceAtMost(if (t.durationMs > 0) t.durationMs else remaining)
             }
@@ -65,26 +94,36 @@ data class Book(
     }
 
     fun chapterStartGlobal(index: Int): Long {
-        val c = effectiveChapters.getOrNull(index) ?: return 0
-        return globalMs(c.trackIndex, c.startMs)
+        val starts = chapterStartsGlobal
+        return if (index in starts.indices) starts[index] else 0L
     }
 
     fun chapterEndGlobal(index: Int): Long {
-        val chs = effectiveChapters
-        return if (index + 1 < chs.size) chapterStartGlobal(index + 1) else durationMs
+        val starts = chapterStartsGlobal
+        return if (index + 1 < starts.size) starts[index + 1] else durationMs
     }
 
     fun chapterIndexAt(trackIndex: Int, positionMs: Long): Int {
-        val g = globalMs(trackIndex, positionMs)
-        val chs = effectiveChapters
+        val starts = chapterStartsGlobal
+        if (starts.isEmpty()) return 0
+        val target = globalMs(trackIndex, positionMs) + 250
+        var lo = 0
+        var hi = starts.lastIndex
         var found = 0
-        for (i in chs.indices) {
-            if (chapterStartGlobal(i) <= g + 250) found = i else break
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (starts[mid] <= target) {
+                found = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
         }
         return found
     }
 }
 
+@Immutable
 @Serializable
 data class Progress(
     val trackIndex: Int = 0,
@@ -140,7 +179,17 @@ object Library {
 
     fun formatClock(ms: Long): String {
         val s = (ms.coerceAtLeast(0)) / 1000
-        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60)
-        else "%d:%02d".format(s / 60, s % 60)
+        val h = s / 3600
+        val m = (s / 60) % 60
+        val sec = s % 60
+        return buildString(8) {
+            if (h > 0) {
+                append(h).append(':')
+                if (m < 10) append('0')
+            }
+            append(m).append(':')
+            if (sec < 10) append('0')
+            append(sec)
+        }
     }
 }

@@ -15,7 +15,23 @@
   const u32 = (b, i) => ((b[i] * 0x1000000) + ((b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]));
   const u64 = (b, i) => u32(b, i) * 0x100000000 + u32(b, i + 4);
   const fourcc = (b, i) => String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
-  const utf8 = (b, s, e) => new TextDecoder('utf-8').decode(b.subarray(s, e));
+  const UTF8_DEC = new TextDecoder('utf-8');
+  const UTF16BE_DEC = new TextDecoder('utf-16be');
+  const UTF16LE_DEC = new TextDecoder('utf-16le');
+  const utf8 = (b, s, e) => UTF8_DEC.decode(b.subarray(s, e));
+
+  async function mapPool(items, concurrency, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i], i);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
 
   /** Random access over a file with a small block cache, like the app's RangeSource. */
   class RangeSource {
@@ -176,7 +192,7 @@
       const n = Math.min(u16(b, 0), b.length - 2);
       if (n <= 0) return `Chapter ${i + 1}`;
       const s = (n >= 2 && b[2] === 0xFE && b[3] === 0xFF)
-        ? new TextDecoder('utf-16be').decode(b.subarray(4, 2 + n)) : utf8(b, 2, 2 + n);
+        ? UTF16BE_DEC.decode(b.subarray(4, 2 + n)) : utf8(b, 2, 2 + n);
       return s.trim() || `Chapter ${i + 1}`;
     }
     async function shallowTrak(trak) {
@@ -221,9 +237,9 @@
     else if (enc === 1) {
       const le = raw[0] === 0xFF && raw[1] === 0xFE;
       const body = (raw[0] === 0xFF && raw[1] === 0xFE) || (raw[0] === 0xFE && raw[1] === 0xFF) ? raw.subarray(2) : raw;
-      s = new TextDecoder(le ? 'utf-16le' : 'utf-16be').decode(body);
-    } else if (enc === 2) s = new TextDecoder('utf-16be').decode(raw);
-    else s = new TextDecoder('utf-8').decode(raw);
+      s = (le ? UTF16LE_DEC : UTF16BE_DEC).decode(body);
+    } else if (enc === 2) s = UTF16BE_DEC.decode(raw);
+    else s = UTF8_DEC.decode(raw);
     s = s.replace(/^[\u0000 ]+|[\u0000 ]+$/g, '').split('\u0000')[0];
     return s.trim() ? s : null;
   }
@@ -343,25 +359,33 @@
   async function buildBook(group, openSource, parentName, now = Date.now()) {
     const first = group[0];
     const [phTitle, phIndex] = splitSeriesIndex(group.length === 1 ? stripExtension(first.name) : prettyTrackName(first.name, 0));
-    const tracks = [], chapters = [];
-    let title = null, album = null, artist = null, grouping = null, cover = null;
-    for (let i = 0; i < group.length; i++) {
-      const f = group[i], src = openSource(f);
+    const probed = await mapPool(group, 4, async (f, i) => {
+      const src = openSource(f);
       const t = { fileId: f.id, name: f.name, mimeType: f.mimeType, size: Number(f.size) || 0, durationMs: 0 };
       const head = await src.read(0, 12);
       const mp4 = head.length >= 8 ? fourcc(head, 4) === 'ftyp' : isMp4Name(t);
       if (mp4) {
         const info = await parseMp4(src);
         t.durationMs = info.durationMs;
-        for (const [start, name] of info.chapters) chapters.push({ title: name, trackIndex: i, startMs: start });
-        if (i === 0) { title = info.title; album = info.album; artist = info.artist || info.albumArtist; grouping = info.grouping; cover = info.cover; }
+        return {
+          track: t,
+          chapters: info.chapters.map(([start, name]) => ({ title: name, trackIndex: i, startMs: start })),
+          meta: i === 0 ? info : null,
+        };
       } else {
         const info = await probeMp3(src, i === 0);
         t.durationMs = info.durationMs;
-        if (i === 0) { title = info.title; album = info.album; artist = info.artist || info.albumArtist; cover = info.cover; }
+        return { track: t, chapters: [], meta: i === 0 ? info : null };
       }
-      tracks.push(t);
-    }
+    });
+    const tracks = probed.map((r) => r.track);
+    const chapters = probed.flatMap((r) => r.chapters);
+    const meta = probed[0] && probed[0].meta;
+    const title = meta ? meta.title : null;
+    const album = meta ? meta.album : null;
+    const artist = meta ? (meta.artist || meta.albumArtist) : null;
+    const grouping = meta ? (meta.grouping || null) : null;
+    const cover = meta ? meta.cover : null;
     const pName = parentName && parentName !== 'My Drive' ? parentName : null;
     const single = tracks.length === 1;
     const raw = ((single ? (title || album) : (album || pName)) || '').trim() ? (single ? (title || album) : (album || pName)) : null;

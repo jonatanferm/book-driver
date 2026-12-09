@@ -23,6 +23,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +47,7 @@ import se.jferm.bookdriver.ui.theme.Condensed
 import se.jferm.bookdriver.ui.theme.Inter
 import se.jferm.bookdriver.ui.theme.Type
 
+@Immutable
 class SpeedSleepActions(
     val onSpeed: (Float) -> Unit,
     val onSleepMinutes: (Int) -> Unit,
@@ -158,6 +160,7 @@ private fun Choice(text: String, selected: Boolean, modifier: Modifier, height: 
     }
 }
 
+@Immutable
 class SettingsActions(
     val onSwitchAccount: () -> Unit,
     val onSignOut: () -> Unit,

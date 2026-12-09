@@ -21,6 +21,7 @@ fun buildDriveHttpClient(auth: GoogleAuth): OkHttpClient =
         .authenticator(TokenAuthenticator(auth))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
 private class AuthInterceptor(private val auth: GoogleAuth) : Interceptor {
