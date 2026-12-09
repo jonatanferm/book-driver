@@ -4,7 +4,10 @@
 // is answered here instead: we forward the browser's Range request to Drive with the user's
 // access token and hand back a 206 the element can seek in. The token lives only in memory.
 
-const VERSION = 2;
+const VERSION = 3;
+const CHUNK = 2 * 1024 * 1024; // cap each Range response to 2 MB so the SW never holds a long-lived stream
+const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let token = null;
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -46,22 +49,44 @@ async function stream(fileId, size, request) {
 
   const m = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get('Range') || '');
   const start = m ? Number(m[1]) : 0;
-  const end = m && m[2] ? Number(m[2]) : (size ? size - 1 : null);
+  if (size && start >= size) {
+    return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+  }
+  let end = m && m[2] ? Number(m[2]) : (size ? size - 1 : null);
+  if (size) end = Math.min(end ?? size - 1, start + CHUNK - 1, size - 1);
   const range = end != null ? `bytes=${start}-${end}` : `bytes=${start}-`;
 
+  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
   let res;
-  try {
-    res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-      headers: { Authorization: `Bearer ${token}`, Range: range },
-    });
-  } catch (err) {
-    return new Response('Network error', { status: 503 });
+  let refreshed = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (request.signal && request.signal.aborted) return new Response(null, { status: 499 });
+    try {
+      res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}`, Range: range },
+        signal: request.signal,
+      });
+    } catch (err) {
+      if (request.signal && request.signal.aborted) return new Response(null, { status: 499 });
+      if (attempt < 2) { await sleep(500 * (attempt + 1)); continue; }
+      return new Response('Network error', { status: 503 });
+    }
+    if (res.status === 401 && !refreshed) {
+      refreshed = true;
+      const stale = token;
+      const fresh = await askForToken();
+      if (fresh && fresh !== stale) { token = fresh; attempt--; continue; }
+      token = null;
+      notifyPages({ type: 'auth-expired' });
+      return new Response(await res.text(), { status: 401 });
+    }
+    if (RETRY_STATUS.has(res.status) && attempt < 2) {
+      await sleep(500 * (attempt + 1));
+      continue;
+    }
+    break;
   }
-  if (res.status === 401) {
-    token = null;
-    notifyPages({ type: 'auth-expired' });
-  }
-  if (!res.ok) return new Response(await res.text(), { status: res.status });
+  if (!res || !res.ok) return new Response(res ? await res.text() : 'Network error', { status: res ? res.status : 503 });
 
   // Drive's CORS response doesn't expose Content-Range, so rebuild the headers we know.
   const headers = new Headers();

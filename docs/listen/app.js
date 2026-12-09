@@ -55,6 +55,8 @@ const BD = (() => {
   let filter = 'all';
   let sleep = { mode: 'off', remaining: 0, chapterEnd: 0 };
   let pausedAt = 0, lastSaved = 0, lastTick = 0, dragging = false, view = 'welcome';
+  let retryTimer = null, retries = 0, retryWindow = 0;
+  function cancelRetry() { if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; } }
 
   // ---- helpers -----------------------------------------------------------------------
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -784,6 +786,7 @@ const BD = (() => {
   }
 
   function loadTrack(i, posMs, autoplay) {
+    cancelRetry();
     const t = cur.book.tracks[i];
     cur.track = i;
     pendingSeek = posMs / 1000;
@@ -791,7 +794,10 @@ const BD = (() => {
     audio.src = `stream/${encodeURIComponent(t.fileId)}?size=${t.size || 0}`;
     audio.defaultPlaybackRate = speed;
     audio.playbackRate = speed;
-    if (autoplay) audio.play().catch((e) => { if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message); });
+    if (autoplay) audio.play().catch((e) => {
+      if (e.name === 'NotAllowedError') showStatus('Tap play to resume.');
+      else if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message);
+    });
     else audio.load();
   }
 
@@ -812,7 +818,7 @@ const BD = (() => {
       else if (e.name !== 'AbortError') showStatus('Couldn’t start playback: ' + e.message);
     });
   }
-  const pause = () => audio.pause();
+  const pause = () => { cancelRetry(); audio.pause(); };
   const togglePlay = () => (audio.paused ? play() : pause());
 
   function seekGlobal(g, keepPlaying, fromUser = true) {
@@ -843,7 +849,7 @@ const BD = (() => {
     if (pendingSeek != null) { audio.currentTime = pendingSeek; pendingSeek = null; }
   });
   audio.addEventListener('play', () => { updatePlayIcons(); if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; });
-  audio.addEventListener('playing', () => { updatePlayIcons(); showStatus(''); });
+  audio.addEventListener('playing', () => { cancelRetry(); updatePlayIcons(); showStatus(''); });
   audio.addEventListener('waiting', updatePlayIcons);
   audio.addEventListener('pause', () => {
     pausedAt = Date.now();
@@ -863,7 +869,29 @@ const BD = (() => {
   });
   audio.addEventListener('error', () => {
     if (!cur) return;
-    showStatus(token ? 'Playback stopped (couldn’t read the file). Tap play to try again.' : 'Your Google session expired. Tap play to continue.');
+    if (!token) {
+      cancelRetry();
+      showStatus('Your Google session expired. Tap play to continue.');
+      updatePlayIcons();
+      return;
+    }
+    const now = Date.now();
+    if (now - retryWindow > 120_000) { retryWindow = now; retries = 0; }
+    if (retries < 3) {
+      retries++;
+      const pos = globalNow();
+      showStatus('Reconnecting…');
+      updatePlayIcons();
+      cancelRetry();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!cur || !token) return;
+        const [ti, ms] = locate(cur.book, pos);
+        loadTrack(ti, ms, true);
+      }, 1500 * retries);
+      return;
+    }
+    showStatus('Playback stopped (couldn’t read the file). Tap play to try again.');
     updatePlayIcons();
   });
 
