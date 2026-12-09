@@ -4,19 +4,27 @@
 // is answered here instead: we forward the browser's Range request to Drive with the user's
 // access token and hand back a 206 the element can seek in. The token lives only in memory.
 
-const VERSION = 3;
+const VERSION = 4;
+const MEDIA_CACHE = 'bd-media-v1';
+const MAX_CHUNKS = 40; // ~80 MB local cache so moov atoms & recent audio start instantly
 const CHUNK = 2 * 1024 * 1024; // cap each Range response to 2 MB so the SW never holds a long-lived stream
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let token = null;
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((ks) => Promise.all(ks.filter((k) => k.startsWith('bd-media-') && k !== MEDIA_CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
 
 self.addEventListener('message', (e) => {
   const m = e.data || {};
   if (m.type === 'token') token = m.token;
-  if (m.type === 'signout') token = null;
+  if (m.type === 'signout') { token = null; caches.delete(MEDIA_CACHE).catch(() => {}); }
 });
 
 self.addEventListener('fetch', (e) => {
@@ -25,7 +33,7 @@ self.addEventListener('fetch', (e) => {
   if (at < 0 || url.origin !== self.location.origin) return;
   const fileId = decodeURIComponent(url.pathname.slice(at + '/stream/'.length));
   const size = Number(url.searchParams.get('size')) || null;
-  e.respondWith(stream(fileId, size, e.request));
+  e.respondWith(stream(fileId, size, e.request, e));
 });
 
 async function askForToken() {
@@ -43,7 +51,16 @@ async function askForToken() {
   return null;
 }
 
-async function stream(fileId, size, request) {
+async function putChunk(key, res) {
+  try {
+    const cache = await caches.open(MEDIA_CACHE);
+    await cache.put(key, res);
+    const keys = await cache.keys();
+    while (keys.length > MAX_CHUNKS) await cache.delete(keys.shift());
+  } catch { /* aborted stream or quota full: ignore */ }
+}
+
+async function stream(fileId, size, request, event) {
   if (!token) token = await askForToken();
   if (!token) return new Response('Not signed in', { status: 401 });
 
@@ -55,6 +72,17 @@ async function stream(fileId, size, request) {
   let end = m && m[2] ? Number(m[2]) : (size ? size - 1 : null);
   if (size) end = Math.min(end ?? size - 1, start + CHUNK - 1, size - 1);
   const range = end != null ? `bytes=${start}-${end}` : `bytes=${start}-`;
+
+  const cacheKey = (size && end != null && (end - start + 1) <= CHUNK)
+    ? new Request(`${self.location.origin}/__bd_chunk__/${encodeURIComponent(fileId)}/${start}-${end}`)
+    : null;
+  if (cacheKey) {
+    try {
+      const cache = await caches.open(MEDIA_CACHE);
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    } catch { /* cache unavailable */ }
+  }
 
   const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
   let res;
@@ -100,7 +128,9 @@ async function stream(fileId, size, request) {
     const len = res.headers.get('Content-Length');
     if (len) headers.set('Content-Length', len);
   }
-  return new Response(res.body, { status: res.status === 206 ? 206 : 200, headers });
+  const out = new Response(res.body, { status: res.status === 206 ? 206 : 200, headers });
+  if (cacheKey && res.status === 206) event.waitUntil(putChunk(cacheKey, out.clone()));
+  return out;
 }
 
 async function notifyPages(msg) {

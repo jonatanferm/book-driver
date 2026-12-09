@@ -119,6 +119,7 @@ class MainActivity : ComponentActivity() {
                 val stack by vm.stack.collectAsStateWithLifecycle()
                 val sheet by vm.sheet.collectAsStateWithLifecycle()
                 val books by vm.library.books.collectAsStateWithLifecycle()
+                val libraryLoaded by vm.library.loaded.collectAsStateWithLifecycle()
                 val progress by vm.library.progress.collectAsStateWithLifecycle()
                 val playback by vm.playback.collectAsStateWithLifecycle()
                 val account by vm.auth.account.collectAsStateWithLifecycle()
@@ -211,6 +212,7 @@ class MainActivity : ComponentActivity() {
                                 books, progress, playback, account, vm.coversDir,
                                 libraryActions,
                                 folderNeedsPermission = folderNeedsPermission,
+                                libraryLoaded = libraryLoaded,
                             )
                             Screen.Player -> if (currentBook == null) {
                                 LaunchedEffect(Unit) { kotlinx.coroutines.delay(1500); if (vm.currentBook() == null) vm.back() }

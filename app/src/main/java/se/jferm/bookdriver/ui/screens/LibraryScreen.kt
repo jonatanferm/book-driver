@@ -101,6 +101,7 @@ fun LibraryScreen(
     coversDir: File,
     actions: LibraryActions,
     folderNeedsPermission: String? = null,
+    libraryLoaded: Boolean = true,
 ) {
     var filter by rememberSaveable { mutableStateOf(Filter.All) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -146,7 +147,7 @@ fun LibraryScreen(
                 item(span = { GridItemSpan(2) }) { FolderPermissionCard(folderNeedsPermission, actions.onAllowFolder) }
             }
             if (books.isEmpty()) {
-                item(span = { GridItemSpan(2) }) { EmptyLibrary(actions.onAddBook) }
+                if (libraryLoaded) item(span = { GridItemSpan(2) }) { EmptyLibrary(actions.onAddBook) }
             } else {
                 if (continueBook != null && !searching) {
                     item(span = { GridItemSpan(2) }) {

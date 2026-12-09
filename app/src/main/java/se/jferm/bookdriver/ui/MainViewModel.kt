@@ -211,6 +211,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (auth.account.value == null) { _toast.value = "Sign in first"; return }
         _toast.value = "Syncing with Drive…"
         viewModelScope.launch {
+            library.awaitLoaded()
             val before = library.progress.value
             val summary = coroutineScope {
                 val p = async { deps.progressSync.syncNow() }
@@ -233,6 +234,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, null)
 
     private suspend fun syncWithDrive() {
+        library.awaitLoaded()
         val before = library.progress.value
         coroutineScope {
             val p = async { deps.progressSync.syncNow() }

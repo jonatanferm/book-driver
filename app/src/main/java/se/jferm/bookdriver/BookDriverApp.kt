@@ -22,37 +22,26 @@ class BookDriverApp : Application() {
 
     lateinit var auth: GoogleAuth
         private set
-    lateinit var http: OkHttpClient
-        private set
-    lateinit var drive: DriveApi
-        private set
     lateinit var library: LibraryRepository
         private set
     lateinit var settings: Settings
         private set
-    lateinit var importer: BookImporter
-        private set
-    lateinit var progressSync: ProgressSync
-        private set
-    lateinit var librarySync: LibrarySync
-        private set
-    lateinit var folderWatch: FolderWatch
-        private set
-    lateinit var sleepTimer: SleepTimer
-        private set
+
+    // Deferred off Application.onCreate() so OkHttp/TLS and SensorManager setup don't slow cold start.
+    val http: OkHttpClient by lazy { buildDriveHttpClient(auth) }
+    val drive: DriveApi by lazy { DriveApi(http) }
+    val importer: BookImporter by lazy { BookImporter(drive, library, appScope) }
+    val progressSync: ProgressSync by lazy { ProgressSync(drive, library, appScope) }
+    val librarySync: LibrarySync by lazy { LibrarySync(drive, library, appScope) }
+    val folderWatch: FolderWatch by lazy { FolderWatch(drive, auth, importer) }
+    val sleepTimer: SleepTimer by lazy { SleepTimer(this, settings) }
 
     override fun onCreate() {
         super.onCreate()
-        auth = GoogleAuth(this, getSharedPreferences("auth", MODE_PRIVATE))
-        http = buildDriveHttpClient(auth)
-        drive = DriveApi(http)
+        // Kick off library JSON load on Dispatchers.IO immediately so it overlaps with Activity/Compose setup.
         library = LibraryRepository(this, appScope)
+        auth = GoogleAuth(this, getSharedPreferences("auth", MODE_PRIVATE))
         settings = Settings(this)
-        importer = BookImporter(drive, library, appScope)
-        progressSync = ProgressSync(drive, library, appScope)
-        librarySync = LibrarySync(drive, library, appScope)
-        folderWatch = FolderWatch(drive, auth, importer)
         library.onLibraryChanged = { if (auth.account.value != null) librarySync.schedule() }
-        sleepTimer = SleepTimer(this, settings)
     }
 }

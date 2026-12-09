@@ -381,6 +381,7 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            app.library.ensureLoaded()
             val progress = app.library.progress.value
             val books = app.library.books.value
                 .sortedByDescending { progress[it.id]?.lastPlayedAt ?: it.addedAt }
@@ -436,6 +437,7 @@ class PlaybackService : MediaLibraryService() {
             // first, so we resume where you last listened on any device.
             val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             scope.launch {
+                app.library.awaitLoaded()
                 if (app.auth.account.value != null) withTimeoutOrNull(2_500) { app.progressSync.syncNow() }
                 val progress = app.library.progress.value
                 val last = app.library.books.value

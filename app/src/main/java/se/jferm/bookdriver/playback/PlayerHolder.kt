@@ -71,8 +71,8 @@ object PlayerFactory {
         .setBufferDurationsMs(
             /* minBufferMs = */ 3 * 60_000,
             /* maxBufferMs = */ 10 * 60_000,
-            /* bufferForPlaybackMs = */ 2_500,
-            /* bufferForPlaybackAfterRebufferMs = */ 5_000,
+            /* bufferForPlaybackMs = */ 1_000,
+            /* bufferForPlaybackAfterRebufferMs = */ 2_000,
         )
         .setTargetBufferBytes(32 * 1024 * 1024)
         .setPrioritizeTimeOverSizeThresholds(true)

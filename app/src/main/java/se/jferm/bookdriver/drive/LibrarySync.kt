@@ -83,6 +83,7 @@ class LibrarySync(
     fun reset() { pending?.cancel() }
 
     private suspend fun sync(): String {
+        repo.awaitLoaded()
         val files = drive.listAppData()
         // Normally one library.json. If there are several, merge them all and keep the newest.
         val copies = files.filter { it.name == FILE_NAME }.sortedByDescending { it.modifiedTime ?: "" }

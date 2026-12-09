@@ -28,6 +28,7 @@ class ProgressSync(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val mutex = Mutex()
     private var fileId: String? = null
+    private var checkedDuplicates = false
     private var pending: Job? = null
     @Volatile private var lastSyncAt = 0L
 
@@ -39,6 +40,7 @@ class ProgressSync(
      */
     suspend fun syncNow() = mutex.withLock {
         runCatching {
+            repo.awaitLoaded()
             val remote = pull()
             if (remote.isNotEmpty()) {
                 val changed = repo.mergeRemoteProgress(remote)
@@ -62,10 +64,24 @@ class ProgressSync(
     fun reset() {
         pending?.cancel()
         fileId = null
+        checkedDuplicates = false
     }
 
     private suspend fun pull(): Map<String, Progress> {
+        // Fast path: once we've verified there are no duplicates this session, download the cached
+        // file id directly in 1 Drive round-trip instead of searching appDataFolder every time.
+        val cachedId = fileId
+        if (cachedId != null && checkedDuplicates) {
+            try {
+                return runCatching { json.decodeFromString(ProgressFile.serializer(), drive.downloadText(cachedId)).books }
+                    .getOrElse { emptyMap() }
+            } catch (e: DriveException) {
+                if (e.code != 404) throw e
+                fileId = null
+            }
+        }
         val copies = drive.findAppDataFiles(FILE_NAME)
+        checkedDuplicates = true
         if (copies.isEmpty()) return emptyMap()
         fileId = copies.first().id
         // Normally one file. If two devices ever created it at once, merge every copy (newest

@@ -171,12 +171,13 @@ const BD = (() => {
     }
     t.style.fontSize = lo + 'px';
   }
+  const COVER_CACHE = 'bd-covers-v1';
   function coverEl(b) {
     const c = el('div', 'cover');
     c.append(generatedCover(b));
     coverUrl(b).then((url) => {
       if (!url) return;
-      const img = new Image(); img.alt = ''; img.src = url;
+      const img = new Image(); img.alt = ''; img.decoding = 'async'; img.loading = 'lazy'; img.src = url;
       img.onload = () => { c.replaceChildren(img); };
     });
     return c;
@@ -184,8 +185,26 @@ const BD = (() => {
   function coverUrl(b) {
     if (covers[b.id]) return covers[b.id];
     const id = files[`cover-${b.id}.img`];
-    covers[b.id] = !id ? Promise.resolve(null)
-      : api(`/files/${id}?alt=media`).then((r) => r.blob()).then((blob) => URL.createObjectURL(blob)).catch(() => null);
+    if (!id) return Promise.resolve(null);
+    covers[b.id] = (async () => {
+      const cacheKey = `${location.origin}/__bd_cover__/${encodeURIComponent(id)}`;
+      try {
+        if ('caches' in window) {
+          const cache = await caches.open(COVER_CACHE);
+          const hit = await cache.match(cacheKey);
+          if (hit) return URL.createObjectURL(await hit.blob());
+          const r = await api(`/files/${id}?alt=media`);
+          const blob = await r.blob();
+          cache.put(cacheKey, new Response(blob, { headers: { 'Content-Type': blob.type || 'image/jpeg' } })).catch(() => {});
+          return URL.createObjectURL(blob);
+        }
+        const r = await api(`/files/${id}?alt=media`);
+        return URL.createObjectURL(await r.blob());
+      } catch {
+        delete covers[b.id];
+        return null;
+      }
+    })();
     return covers[b.id];
   }
 
@@ -304,23 +323,48 @@ const BD = (() => {
   let libraryEntries = {};   // library.json as stored: id -> {book|null, updatedAt}
   let settings = {};         // settings.json: { libraryFolder: {id, name}, updatedAt }
 
-  async function loadAll() {
-    const list = await (await api('/files?spaces=appDataFolder&pageSize=1000&orderBy=modifiedTime&fields=files(id,name,modifiedTime)', { fresh: true })).json();
-    // If a file ever exists twice, use the newest copy (the app does the same).
-    files = {}; const modified = {};
-    for (const f of list.files) {
-      if (!files[f.name] || f.modifiedTime > modified[f.name]) { files[f.name] = f.id; modified[f.name] = f.modifiedTime; }
-    }
-    librarySavedAt = modified['library.json'] ? new Date(modified['library.json']) : null;
-    const getJson = (name) => files[name] ? api(`/files/${files[name]}?alt=media`, { fresh: true }).then((r) => r.json()) : null;
-    const [lib, prog, set] = await Promise.all([getJson('library.json'), Promise.resolve(getJson('progress.json')).catch(() => null),
-      Promise.resolve(getJson('settings.json')).catch(() => null)]);
-    libraryEntries = (lib && lib.books) || {};
-    settings = set || {};
+  function applyLibraryEntries(entries) {
+    libraryEntries = entries || {};
     books = Object.values(libraryEntries).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length);
-    progress = mergeProgress(progress, prog && prog.books);
-    store.set('progress', progress);
-    return { hasLibrary: !!lib };
+  }
+
+  let pendingLoad = null;
+  function loadAll() {
+    if (pendingLoad) return pendingLoad;
+    pendingLoad = (async () => {
+      const list = await (await api('/files?spaces=appDataFolder&pageSize=1000&orderBy=modifiedTime&fields=files(id,name,modifiedTime)', { fresh: true })).json();
+      // If a file ever exists twice, use the newest copy (the app does the same).
+      files = {}; const modified = {};
+      for (const f of list.files) {
+        if (!files[f.name] || f.modifiedTime > modified[f.name]) { files[f.name] = f.id; modified[f.name] = f.modifiedTime; }
+      }
+      librarySavedAt = modified['library.json'] ? new Date(modified['library.json']) : null;
+      const getJson = (name) => files[name] ? api(`/files/${files[name]}?alt=media`, { fresh: true }).then((r) => r.json()) : null;
+      const [lib, prog, set] = await Promise.all([getJson('library.json'), Promise.resolve(getJson('progress.json')).catch(() => null),
+        Promise.resolve(getJson('settings.json')).catch(() => null)]);
+      applyLibraryEntries(lib && lib.books);
+      settings = set || {};
+      progress = mergeProgress(progress, prog && prog.books);
+      lastPullAt = Date.now();
+      store.set('progress', progress);
+      store.set('library', libraryEntries);
+      store.set('files', files);
+      return { hasLibrary: !!lib };
+    })().finally(() => { pendingLoad = null; });
+    return pendingLoad;
+  }
+
+  /** Fast progress-only check using the cached progress.json id (1 request instead of full loadAll). */
+  async function pullProgress() {
+    if (!token || Date.now() > tokenExp - 60_000) return;
+    if (!files['progress.json']) return pull();
+    try {
+      const prog = await (await api(`/files/${files['progress.json']}?alt=media`, { fresh: true })).json();
+      progress = mergeProgress(progress, prog && prog.books);
+      store.set('progress', progress);
+      lastPullAt = Date.now();
+      followNewer();
+    } catch (e) { if (!(e instanceof AuthError)) console.warn('progress pull failed', e); }
   }
 
   function ago(d) {
@@ -357,10 +401,12 @@ const BD = (() => {
     }
   }
 
-  /** Before resuming or opening a book: check Drive if we haven't lately (gives up after 2.5 s). */
+  /** Before resuming or opening a book: check Drive progress if we haven't lately (gives up after 2 s). */
   async function freshen() {
-    if (!token || Date.now() > tokenExp - 60_000 || Date.now() - lastPullAt < 5_000) return;
-    await Promise.race([pull(), new Promise((r) => setTimeout(r, 2500))]);
+    if (!token || Date.now() > tokenExp - 60_000) return;
+    if (pendingLoad) { await Promise.race([pendingLoad.catch(() => {}), new Promise((r) => setTimeout(r, 2000))]); return; }
+    if (Date.now() - lastPullAt < 15_000) return;
+    await Promise.race([pullProgress(), new Promise((r) => setTimeout(r, 2000))]);
   }
 
   /**
@@ -414,6 +460,20 @@ const BD = (() => {
       if (e instanceof AuthError || !token) setSyncWarning(true);
       console.warn('save failed', e);
     }
+  }
+
+  // ---- lazy-loaded book importer (only fetched when adding books or scanning a folder) -
+  let importerLoaded = null;
+  function ensureImporter() {
+    if (window.BDImport) return Promise.resolve(window.BDImport);
+    if (!importerLoaded) importerLoaded = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'importer.js';
+      s.onload = () => resolve(window.BDImport);
+      s.onerror = () => { importerLoaded = null; reject(new Error('Couldn’t load the book importer.')); };
+      document.head.append(s);
+    });
+    return importerLoaded;
   }
 
   // ---- audiobooks folder: books you put in Drive show up by themselves ---------------
@@ -500,6 +560,7 @@ const BD = (() => {
     scanning = (async () => {
       let added = 0;
       try {
+        await ensureImporter();
         setScanStatus('Checking for new books…');
         const { audio, names } = await walk(folder.id, folder.name);
         const known = new Set();
@@ -539,9 +600,10 @@ const BD = (() => {
     if (files['library.json']) remote = ((await (await api(`/files/${files['library.json']}?alt=media`, { fresh: true })).json()).books) || {};
     const { merged } = BDImport.mergeLibrary({ [book.id]: { book, updatedAt: book.updatedAt } }, remote);
     await writeAppDataJson('library.json', { version: 1, books: merged });
-    libraryEntries = merged;
+    applyLibraryEntries(merged);
     librarySavedAt = new Date();
-    books = Object.values(merged).map((e) => e && e.book).filter((b) => b && b.status === 'READY' && b.tracks && b.tracks.length);
+    store.set('library', libraryEntries);
+    store.set('files', files);
   }
 
   function renderFolderBar() {
@@ -607,7 +669,7 @@ const BD = (() => {
     $('fpUse').disabled = here.id === 'root';
     $('fpUse').textContent = here.id === 'root' ? 'Open a folder to choose it' : `Use “${here.name}”`;
     try {
-      const kids = await listChildren(here.id, false);
+      const [, kids] = await Promise.all([ensureImporter(), listChildren(here.id, false)]);
       if (pickerPath[pickerPath.length - 1] !== here) return; // navigated away meanwhile
       const folders = kids.filter((f) => f.mimeType === FOLDER_MIME);
       const audioHere = kids.filter((f) => BDImport.isAudio(f)).length;
@@ -656,7 +718,7 @@ const BD = (() => {
 
   async function addBooks() {
     if (!PICKER_API_KEY) { toast('Adding books here isn’t set up yet (the picker needs its API key). Add them in the app for now.', 7000); return; }
-    await loadPicker();
+    await Promise.all([loadPicker(), ensureImporter()]);
     const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
       .setIncludeFolders(true).setSelectFolderEnabled(false).setMode(google.picker.DocsViewMode.LIST);
     new google.picker.PickerBuilder()
@@ -674,6 +736,7 @@ const BD = (() => {
   async function importPicked(ids) {
     let added = 0, already = 0, notAudio = 0;
     try {
+      await ensureImporter();
       setScanStatus('Reading the files you picked…');
       const metas = await mapPool(ids, 4, (id) =>
         api(`/files/${encodeURIComponent(id)}?fields=id,name,mimeType,size,parents&supportsAllDrives=true`, { fresh: true }).then((r) => r.json())
@@ -1057,16 +1120,29 @@ const BD = (() => {
   async function signIn() {
     try {
       await requestToken();
-      if (!email) {
-        const me = await (await api('/about?fields=user(emailAddress)')).json();
-        email = me.user.emailAddress; store.set('email', email);
+      const aboutP = !email
+        ? api('/about?fields=user(emailAddress)').then((r) => r.json()).then((me) => {
+            email = me.user.emailAddress; store.set('email', email);
+            $('account').textContent = (email || '?')[0].toUpperCase();
+            $('menuEmail').textContent = email;
+          })
+        : Promise.resolve();
+      if (email) {
+        $('account').textContent = (email || '?')[0].toUpperCase();
+        $('menuEmail').textContent = email;
       }
-      $('account').textContent = (email || '?')[0].toUpperCase();
-      $('menuEmail').textContent = email;
       progress = mergeProgress(store.get('progress', {}), {});
-      await loadAll();
+      // Render cached library immediately (stale-while-revalidate) so repeat visits open in ~0 ms.
+      const cachedFiles = store.get('files', null);
+      if (cachedFiles && typeof cachedFiles === 'object') files = cachedFiles;
+      const cachedLib = store.get('library', null);
+      if (cachedLib && typeof cachedLib === 'object') {
+        applyLibraryEntries(cachedLib);
+        if (books.length) { renderLibrary(); show('library'); }
+      }
+      await Promise.all([aboutP, loadAll()]);
       renderLibrary();
-      show('library');
+      if (view === 'welcome') show('library');
       scanFolder();
     } catch (e) { toast(e.message || String(e), 6000); }
   }
@@ -1081,9 +1157,10 @@ const BD = (() => {
       covers[id].then((url) => { if (url) URL.revokeObjectURL(url); }).catch(() => {});
       delete covers[id];
     }
-    token = null; tokenExp = 0; cur = null; books = []; progress = {};
+    if ('caches' in window) caches.delete(COVER_CACHE).catch(() => {});
+    token = null; tokenExp = 0; cur = null; books = []; progress = {}; files = {}; libraryEntries = {};
     toWorker({ type: 'signout' });
-    store.del('email'); store.del('progress'); email = null;
+    store.del('email'); store.del('progress'); store.del('library'); store.del('files'); email = null;
     $('signin').textContent = 'Sign in with Google';
     $('menu').hidden = true;
     show('welcome');
